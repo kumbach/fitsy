@@ -1,0 +1,689 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, Key};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+// ───────────────────────── FITS parsing ─────────────────────────
+
+struct Card {
+    key: String,
+    value: String,
+    comment: String,
+}
+
+struct Loaded {
+    cards: Vec<Card>,
+    image: egui::ColorImage,
+    info: String,
+}
+
+fn split_value(s: &[u8]) -> (String, String) {
+    let text = String::from_utf8_lossy(s);
+    let t = text.trim_start();
+    if let Some(rest) = t.strip_prefix('\'') {
+        let mut val = String::new();
+        let mut chars = rest.char_indices().peekable();
+        let mut end = rest.len();
+        while let Some((i, ch)) = chars.next() {
+            if ch == '\'' {
+                if let Some(&(_, '\'')) = chars.peek() {
+                    val.push('\'');
+                    chars.next();
+                    continue;
+                }
+                end = i + 1;
+                break;
+            }
+            val.push(ch);
+        }
+        let after = &rest[end.min(rest.len())..];
+        let cm = after.trim().trim_start_matches('/').trim().to_string();
+        (val.trim_end().to_string(), cm)
+    } else {
+        match t.find('/') {
+            Some(i) => (t[..i].trim().to_string(), t[i + 1..].trim().to_string()),
+            None => (t.trim().to_string(), String::new()),
+        }
+    }
+}
+
+/// Returns (cards, byte offset where data begins).
+fn parse_header(b: &[u8]) -> Result<(Vec<Card>, usize), String> {
+    let mut cards = Vec::new();
+    let mut pos = 0;
+    loop {
+        let blk = b.get(pos..pos + 2880).ok_or("truncated header")?;
+        pos += 2880;
+        let mut end = false;
+        for c in blk.chunks_exact(80) {
+            let key = String::from_utf8_lossy(&c[..8]).trim().to_string();
+            if key == "END" {
+                end = true;
+                break;
+            }
+            if key.is_empty() {
+                continue;
+            }
+            if &c[8..10] == b"= " {
+                let (value, comment) = split_value(&c[10..]);
+                cards.push(Card { key, value, comment });
+            } else {
+                cards.push(Card {
+                    key,
+                    value: String::from_utf8_lossy(&c[8..]).trim().to_string(),
+                    comment: String::new(),
+                });
+            }
+        }
+        if end {
+            return Ok((cards, pos));
+        }
+    }
+}
+
+fn mtf(m: f32, x: f32) -> f32 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        (m - 1.0) * x / ((2.0 * m - 1.0) * x - m)
+    }
+}
+
+/// PixInsight-style auto screen-transfer-function (median/MAD based).
+struct Stretch {
+    c0: f32,
+    m: f32,
+}
+
+impl Stretch {
+    fn new(p: &[f32], scale: f32) -> Self {
+        let step = (p.len() / 100_000).max(1);
+        let mut s: Vec<f32> = p.iter().step_by(step).map(|v| v / scale).collect();
+        let mid = s.len() / 2;
+        let med = *s.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+        let mut d: Vec<f32> = s.iter().map(|v| (v - med).abs()).collect();
+        let mad = (*d.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1 * 1.4826).max(1e-5);
+        let c0 = (med - 2.8 * mad).clamp(0.0, 0.9);
+        let mn = ((med - c0) / (1.0 - c0)).clamp(0.0, 1.0);
+        let m = mtf(0.25, mn).clamp(1e-4, 1.0);
+        Stretch { c0, m }
+    }
+    #[inline]
+    fn apply(&self, x: f32) -> f32 {
+        mtf(self.m, ((x - self.c0) / (1.0 - self.c0)).clamp(0.0, 1.0))
+    }
+}
+
+/// 2x2 binning debayer: fast, half resolution, no interpolation artifacts.
+fn debayer(p: &[f32], w: usize, pat: &[u8], ow: usize, oh: usize) -> Vec<Vec<f32>> {
+    let ch: Vec<usize> = pat
+        .iter()
+        .map(|&c| match c.to_ascii_uppercase() {
+            b'R' => 0,
+            b'B' => 2,
+            _ => 1,
+        })
+        .collect();
+    (0..3)
+        .map(|k| {
+            (0..ow * oh)
+                .into_par_iter()
+                .map(|i| {
+                    let (x, y) = (i % ow, i / ow);
+                    let (mut acc, mut n) = (0.0f32, 0.0f32);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            if ch[dy * 2 + dx] == k {
+                                acc += p[(2 * y + dy) * w + 2 * x + dx];
+                                n += 1.0;
+                            }
+                        }
+                    }
+                    if n > 0.0 { acc / n } else { 0.0 }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn process(b: &[u8]) -> Result<Loaded, String> {
+    let (cards, start) = parse_header(b)?;
+    let get = |k: &str| cards.iter().find(|c| c.key == k).map(|c| c.value.as_str());
+    let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok());
+
+    let bitpix = num("BITPIX").ok_or("missing BITPIX")? as i32;
+    let naxis = num("NAXIS").ok_or("missing NAXIS")? as usize;
+    if naxis < 2 {
+        return Err("no 2D image data".into());
+    }
+    let w = num("NAXIS1").ok_or("missing NAXIS1")? as usize;
+    let h = num("NAXIS2").ok_or("missing NAXIS2")? as usize;
+    let c = if naxis >= 3 { num("NAXIS3").unwrap_or(1.0) as usize } else { 1 };
+    let bs = num("BSCALE").unwrap_or(1.0) as f32;
+    let bz = num("BZERO").unwrap_or(0.0) as f32;
+    let bps = (bitpix.unsigned_abs() / 8) as usize;
+    let n = w * h * c.max(1);
+    let raw = b.get(start..start + n * bps).ok_or("truncated data")?;
+
+    let data: Vec<f32> = match bitpix {
+        8 => raw.par_iter().map(|&v| v as f32 * bs + bz).collect(),
+        16 => raw
+            .par_chunks_exact(2)
+            .map(|c| i16::from_be_bytes([c[0], c[1]]) as f32 * bs + bz)
+            .collect(),
+        32 => raw
+            .par_chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 * bs + bz)
+            .collect(),
+        -32 => raw
+            .par_chunks_exact(4)
+            .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]) * bs + bz)
+            .collect(),
+        -64 => raw
+            .par_chunks_exact(8)
+            .map(|c| {
+                f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32 * bs + bz
+            })
+            .collect(),
+        _ => return Err(format!("unsupported BITPIX {bitpix}")),
+    };
+
+    let scale = match bitpix {
+        8 => 255.0,
+        16 => 65535.0,
+        _ => {
+            let m = data.par_iter().cloned().reduce(|| f32::MIN, f32::max);
+            if m <= 1.0 { 1.0 } else { m }
+        }
+    };
+
+    let bayer = get("BAYERPAT").map(|s| s.trim().to_string());
+    let (planes, pw, ph, mode): (Vec<Vec<f32>>, usize, usize, String) = if c >= 3 {
+        let pl = (0..3).map(|k| data[k * w * h..(k + 1) * w * h].to_vec()).collect();
+        (pl, w, h, "RGB".into())
+    } else if let Some(pat) = bayer.filter(|p| p.len() == 4) {
+        let (ow, oh) = (w / 2, h / 2);
+        let pl = debayer(&data[..w * h], w, pat.as_bytes(), ow, oh);
+        (pl, ow, oh, format!("Bayer {pat} (2x2 binned)"))
+    } else {
+        (vec![data[..w * h].to_vec()], w, h, "mono".into())
+    };
+
+    let params: Vec<Stretch> = planes.par_iter().map(|p| Stretch::new(p, scale)).collect();
+    let flip = get("ROWORDER").map(|s| !s.contains("TOP")).unwrap_or(true);
+
+    let mut pixels = vec![Color32::BLACK; pw * ph];
+    pixels.par_chunks_mut(pw).enumerate().for_each(|(oy, row)| {
+        let sy = if flip { ph - 1 - oy } else { oy };
+        for (x, px) in row.iter_mut().enumerate() {
+            let i = sy * pw + x;
+            let g = |k: usize| {
+                let kk = if planes.len() == 1 { 0 } else { k };
+                (params[kk].apply(planes[kk][i] / scale) * 255.0 + 0.5) as u8
+            };
+            *px = Color32::from_rgb(g(0), g(1), g(2));
+        }
+    });
+
+    Ok(Loaded {
+        cards,
+        image: egui::ColorImage { size: [pw, ph], pixels },
+        info: format!("{w}x{h}  BITPIX {bitpix}  {mode}"),
+    })
+}
+
+// ───────────────────────── UI ─────────────────────────
+
+use std::collections::HashSet;
+
+type Msg = (u64, Result<Loaded, String>);
+
+struct App {
+    pending_dir: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    sel: Option<usize>,
+    selected: HashSet<PathBuf>, // files checked for recycling
+    highlight: HashSet<usize>,  // rows highlighted in the list
+    anchor: usize,              // anchor row for shift-click ranges
+    tex: Option<egui::TextureHandle>,
+    cards: Vec<Card>,
+    status: String,
+    generation: u64,
+    loading: bool,
+    scroll_to_sel: bool,
+    zoom: f32,        // 1.0 = fit to window
+    offset: egui::Vec2, // pan offset in screen pixels
+    scale_pct: f32,   // actual on-screen scale, for display
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl App {
+    fn new(initial: Option<PathBuf>) -> Self {
+        let (tx, rx) = channel();
+        App {
+            pending_dir: initial,
+            dir: None,
+            files: vec![],
+            sel: None,
+            selected: HashSet::new(),
+            highlight: HashSet::new(),
+            anchor: 0,
+            tex: None,
+            cards: vec![],
+            status: String::new(),
+            generation: 0,
+            loading: false,
+            scroll_to_sel: false,
+            zoom: 1.0,
+            offset: egui::Vec2::ZERO,
+            scale_pct: 100.0,
+            tx,
+            rx,
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.offset = egui::Vec2::ZERO;
+    }
+
+    fn set_dir(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("fit") || e.eq_ignore_ascii_case("fits"))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        self.dir = Some(dir);
+        self.files = files;
+        self.sel = None;
+        self.selected.clear();
+        self.highlight.clear();
+        self.tex = None;
+        self.cards.clear();
+        self.reset_view();
+        self.status = format!("{} file(s)", self.files.len());
+        if !self.files.is_empty() {
+            self.select_only(0, ctx);
+        }
+    }
+
+    fn select(&mut self, i: usize, ctx: &egui::Context) {
+        self.sel = Some(i);
+        self.generation += 1;
+        self.loading = true;
+        let (gen, path, tx, ctx) = (self.generation, self.files[i].clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| process(&b));
+            let _ = tx.send((gen, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Highlight only row i and view it.
+    fn select_only(&mut self, i: usize, ctx: &egui::Context) {
+        self.highlight.clear();
+        self.highlight.insert(i);
+        self.anchor = i;
+        self.select(i, ctx);
+    }
+
+    /// Shift-select: highlight the range anchor..=i and view i.
+    fn extend_to(&mut self, i: usize, ctx: &egui::Context) {
+        let (a, b) = (self.anchor.min(i), self.anchor.max(i));
+        self.highlight = (a..=b).collect();
+        self.select(i, ctx);
+    }
+
+    /// Space: check every highlighted file (or uncheck them all if they are all checked).
+    fn toggle_highlighted(&mut self) {
+        let mut idx: Vec<usize> = self.highlight.iter().copied().filter(|&i| i < self.files.len()).collect();
+        if idx.is_empty() {
+            if let Some(s) = self.sel {
+                idx.push(s);
+            }
+        }
+        let all = idx.iter().all(|&i| self.selected.contains(&self.files[i]));
+        for i in idx {
+            let p = self.files[i].clone();
+            if all {
+                self.selected.remove(&p);
+            } else {
+                self.selected.insert(p);
+            }
+        }
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let p = self.files[i].clone();
+        if !self.selected.remove(&p) {
+            self.selected.insert(p);
+        }
+    }
+
+    fn recycle_selected(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|p| self.selected.contains(*p))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let yes = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Move to Recycle Bin")
+            .set_description(format!("Move {} selected file(s) to the Recycle Bin?", paths.len()))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+        if !yes {
+            return;
+        }
+
+        let result = trash::delete_all(&paths);
+
+        let cur = self.sel.map(|i| self.files[i].clone());
+        let old = self.sel.unwrap_or(0);
+        // keep whatever is still on disk (robust even if some deletes failed)
+        self.files.retain(|p| p.exists());
+        self.selected.retain(|p| p.exists());
+
+        if let Err(e) = result {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Recycle failed")
+                .set_description(format!("Some files could not be moved:\n{e}"))
+                .show();
+        }
+
+        let new_sel = cur
+            .as_ref()
+            .and_then(|c| self.files.iter().position(|p| p == c))
+            .or(if self.files.is_empty() { None } else { Some(old.min(self.files.len() - 1)) });
+        match new_sel {
+            Some(i) if cur.as_ref() == Some(&self.files[i]) => {
+                // current image still there
+                self.sel = Some(i);
+                self.highlight.clear();
+                self.highlight.insert(i);
+                self.anchor = i;
+            }
+            Some(i) => self.select_only(i, ctx),
+            None => {
+                self.highlight.clear();
+                self.sel = None;
+                self.tex = None;
+                self.cards.clear();
+                self.status = "No files".into();
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(d) = self.pending_dir.take() {
+            self.set_dir(d, ctx);
+        }
+
+        // results from the loader thread (ignore stale ones)
+        while let Ok((gen, res)) = self.rx.try_recv() {
+            if gen != self.generation {
+                continue;
+            }
+            self.loading = false;
+            match res {
+                Ok(l) => {
+                    // nearest-neighbour when magnified so zoomed-in pixels stay crisp
+                    let opts = egui::TextureOptions {
+                        magnification: egui::TextureFilter::Nearest,
+                        minification: egui::TextureFilter::Linear,
+                        ..Default::default()
+                    };
+                    self.tex = Some(ctx.load_texture("img", l.image, opts));
+                    self.cards = l.cards;
+                    self.status = l.info;
+                }
+                Err(e) => {
+                    self.tex = None;
+                    self.cards.clear();
+                    self.status = format!("Error: {e}");
+                }
+            }
+        }
+
+        // keyboard: arrows = navigate, Space = toggle select, Delete = recycle selected
+        let (down, up, space, del) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::Delete),
+            )
+        });
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if let Some(s) = self.sel {
+            let target = if down && s + 1 < self.files.len() {
+                Some(s + 1)
+            } else if up && s > 0 {
+                Some(s - 1)
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                if shift {
+                    self.extend_to(t, ctx);
+                } else {
+                    self.select_only(t, ctx);
+                }
+                self.scroll_to_sel = true;
+            }
+            if space {
+                self.toggle_highlighted();
+            }
+        }
+
+        let mut open = false;
+        let mut recycle = del && !self.selected.is_empty();
+        let mut toggle_cur = false;
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open folder…").clicked() {
+                    open = true;
+                }
+                ui.separator();
+                if ui.button("Reset view").clicked() {
+                    self.reset_view();
+                }
+                ui.separator();
+                let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
+                let label = if cur_sel { "Unselect image" } else { "Select image" };
+                if ui.add_enabled(self.sel.is_some(), egui::Button::new(label)).clicked() {
+                    toggle_cur = true;
+                }
+                let n = self.selected.len();
+                if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
+                    self.selected.clear();
+                }
+                if ui
+                    .add_enabled(n > 0, egui::Button::new(format!("Move {n} to Recycle Bin…")))
+                    .clicked()
+                {
+                    recycle = true;
+                }
+                ui.separator();
+                if let Some(d) = &self.dir {
+                    ui.label(d.display().to_string());
+                }
+                ui.label(&self.status);
+                if self.tex.is_some() {
+                    ui.label(format!("{:.0}%", self.scale_pct));
+                }
+                if self.loading {
+                    ui.spinner();
+                }
+            });
+        });
+
+        let mut clicked = None;
+        let mut toggled = None;
+        egui::SidePanel::left("files")
+            .resizable(true)
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                let row_h = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
+                    ui,
+                    row_h,
+                    self.files.len(),
+                    |ui, range| {
+                        for i in range {
+                            let name = self.files[i]
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                let mut chk = self.selected.contains(&self.files[i]);
+                                if ui.checkbox(&mut chk, "").changed() {
+                                    toggled = Some(i);
+                                }
+                                let hl = self.highlight.contains(&i) || (self.highlight.is_empty() && self.sel == Some(i));
+                                let r = ui.selectable_label(hl, name);
+                                if r.clicked() {
+                                    clicked = Some((i, ui.input(|inp| inp.modifiers)));
+                                }
+                                if self.scroll_to_sel && self.sel == Some(i) {
+                                    r.scroll_to_me(None);
+                                }
+                            });
+                        }
+                    },
+                );
+                self.scroll_to_sel = false;
+            });
+
+        egui::SidePanel::right("props")
+            .resizable(true)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
+                    egui::Grid::new("hdr").striped(true).num_columns(2).show(ui, |ui| {
+                        for c in &self.cards {
+                            ui.label(egui::RichText::new(&c.key).monospace().strong());
+                            let r = ui.label(&c.value);
+                            if !c.comment.is_empty() {
+                                r.on_hover_text(&c.comment);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(20));
+            if let Some(tex) = &self.tex {
+                let sz = tex.size_vec2();
+                let fit = (rect.width() / sz.x).min(rect.height() / sz.y);
+
+                // wheel zoom, centred on the mouse pointer
+                if resp.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll != 0.0 {
+                        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                            let new = (self.zoom * (scroll * 0.002).exp()).clamp(0.05, 100.0);
+                            let ratio = new / self.zoom;
+                            let c = rect.center() + self.offset;
+                            let nc = p - (p - c) * ratio;
+                            self.offset = nc - rect.center();
+                            self.zoom = new;
+                        }
+                    }
+                }
+                // drag to pan, double-click to reset
+                if resp.dragged() {
+                    self.offset += resp.drag_delta();
+                }
+                if resp.double_clicked() {
+                    self.zoom = 1.0;
+                    self.offset = egui::Vec2::ZERO;
+                }
+
+                let scale = fit * self.zoom;
+                self.scale_pct = scale * 100.0;
+                let img = egui::Rect::from_center_size(rect.center() + self.offset, sz * scale);
+                ui.painter_at(rect).image(
+                    tex.id(),
+                    img,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        });
+
+        // deferred actions
+        if open {
+            if let Some(d) = rfd::FileDialog::new().set_title("Select folder with .fit files").pick_folder() {
+                self.set_dir(d, ctx);
+            }
+        }
+        if let Some((i, m)) = clicked {
+            if m.shift {
+                self.extend_to(i, ctx);
+            } else if m.ctrl || m.command {
+                if !self.highlight.remove(&i) {
+                    self.highlight.insert(i);
+                }
+                self.anchor = i;
+                self.select(i, ctx);
+            } else if self.sel != Some(i) || self.highlight.len() != 1 {
+                self.select_only(i, ctx);
+            }
+        }
+        if let Some(i) = toggled {
+            self.toggle(i);
+        }
+        if toggle_cur {
+            self.toggle_highlighted();
+        }
+        if recycle {
+            self.recycle_selected(ctx);
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let initial = rfd::FileDialog::new()
+        .set_title("Select folder with .fit files")
+        .pick_folder();
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "FIT Viewer",
+        opts,
+        Box::new(move |_cc| Ok(Box::new(App::new(initial)))),
+    )
+}
