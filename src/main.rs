@@ -1456,6 +1456,16 @@ impl eframe::App for App {
                     if refresh_icon(ui, self.dir.is_some()).clicked() {
                         refresh_files = true;
                     }
+                    // compact copies of the Reject Handling select buttons
+                    let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
+                    let sel_label = if cur_sel { "Unselect" } else { "Select" };
+                    if ui
+                        .add_enabled(self.sel.is_some(), egui::Button::new(sel_label).small())
+                        .on_hover_text("Check / uncheck the highlighted image(s) (Space)")
+                        .clicked()
+                    {
+                        toggle_cur = true;
+                    }
                     // full image <-> thumbnails toggle, right-justified (keys: 1 = full, 2 = thumbnails)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // the label shows the CURRENT view; clicking switches to the other one
@@ -1547,18 +1557,12 @@ impl eframe::App for App {
                 // ── reject handling ──
                 egui::TopBottomPanel::top("reject").resizable(false).show_inside(ui, |ui| {
                     panel_header(ui, "Reject Handling", |_| {});
-                    ui.horizontal_wrapped(|ui| {
-                        let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
-                        let label = if cur_sel { "Unselect image(s)" } else { "Select image(s)" };
-                        if ui.add_enabled(self.sel.is_some(), egui::Button::new(label)).clicked() {
-                            toggle_cur = true;
-                        }
+                    ui.horizontal(|ui| {
                         let n = self.selected.len();
-                        if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
+                        if ui.add_enabled(n > 0, egui::Button::new("Clear All Selections")).clicked() {
                             self.selected.clear();
                         }
                     });
-                    ui.add_space(20.0);
                     // the reject button gets its own line
                     ui.horizontal(|ui| {
                         let n = self.selected.len();
