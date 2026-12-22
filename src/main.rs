@@ -433,6 +433,48 @@ fn style_dark_panel(ui: &mut egui::Ui) {
     v.widgets.inactive.fg_stroke.color = PANEL_TEXT; // list rows, buttons
 }
 
+const STATUS_BAR_HEIGHT: f32 = 27.0;
+
+/// Bottom bar: loading spinner and error text. Fixed height, so it doesn't jump as they come and go.
+fn status_bar(ctx: &egui::Context, loading: bool, status: &str) -> egui::Rect {
+    egui::TopBottomPanel::bottom("status_bar")
+        .resizable(false)
+        .exact_height(STATUS_BAR_HEIGHT)
+        .frame(panel_frame(ctx))
+        .show(ctx, |ui| {
+            style_dark_panel(ui);
+            ui.horizontal_centered(|ui| {
+                if loading {
+                    ui.add(egui::Spinner::new().size(18.0));
+                }
+                if !status.is_empty() {
+                    let text = egui::RichText::new(status).color(Color32::from_rgb(255, 110, 110));
+                    ui.add(egui::Label::new(text).truncate());
+                }
+            });
+        })
+        .response
+        .rect
+}
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+
+    #[test]
+    fn height_is_constant() {
+        let ctx = egui::Context::default();
+        let long = "Error: something went wrong ".repeat(50);
+        for (loading, status) in [(false, ""), (true, ""), (false, "Error"), (true, long.as_str()), (false, "")] {
+            for _ in 0..2 {
+                let mut h = 0.0;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| h = status_bar(ctx, loading, status).height());
+                assert_eq!(h, STATUS_BAR_HEIGHT, "loading={loading} status={status:.10}");
+            }
+        }
+    }
+}
+
 /// Small circular-arrow "refresh" icon button, drawn with the painter (no font glyph needed).
 fn refresh_icon(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     use std::f32::consts::PI;
@@ -1327,6 +1369,9 @@ impl eframe::App for App {
         let mut set_view: Option<bool> = None; // Some(true) = thumbnails, Some(false) = full image
         let mut open_full = false;
 
+        // full window width, so it must be added before the side panels
+        status_bar(ctx, self.loading, &self.status);
+
         let mut clicked = None;
         let mut toggled = None;
         egui::SidePanel::left("files")
@@ -1669,32 +1714,6 @@ impl eframe::App for App {
                 });
         }
 
-        // error text / loading spinner now float over the top-right of the centre area
-        if !self.status.is_empty() || self.loading {
-            let r = ctx.available_rect();
-            egui::Area::new(egui::Id::new("status_overlay"))
-                .order(egui::Order::Foreground)
-                .pivot(egui::Align2::RIGHT_TOP)
-                .fixed_pos(r.right_top() + egui::vec2(-12.0, 8.0))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .fill(Color32::from_black_alpha(170))
-                        .rounding(4.0)
-                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if !self.status.is_empty() {
-                                    ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(255, 110, 110)));
-                                }
-                                if self.loading {
-                                    ui.spinner();
-                                }
-                            });
-                        });
-                });
-        }
-
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             if self.thumb_mode {
                 self.thumb_grid(ui, &mut clicked, &mut toggled, &mut open_full);
@@ -1820,15 +1839,35 @@ impl eframe::App for App {
     }
 }
 
+/// Window/taskbar icon, decoded from the same icon.ico that build.rs embeds in the exe.
+fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../icon.ico"))
+        .expect("icon.ico is a valid icon")
+        .into_rgba8();
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn app_icon_decodes() {
+        let icon = super::app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert!(icon.rgba.chunks(4).any(|p| p[3] != 0));
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 850.0])
+            .with_icon(app_icon()),
         // window position, panel sizes and last folder: settings.cfg next to the exe
         persistence_path: Some(exe_dir_file("settings.cfg")),
         ..Default::default()
     };
     eframe::run_native(
-        "Fitsy",
+        "Fitsy - FIT Viewer for Astrophotographers",
         opts,
         Box::new(|cc| {
             // reopen the folder from last time (if it still exists)

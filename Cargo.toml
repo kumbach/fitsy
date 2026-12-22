@@ -8,6 +8,7 @@ eframe = { version = "0.29", features = ["persistence"] }
 rfd = "0.15"
 rayon = "1.10"
 trash = "5"
+image = { version = "0.25", default-features = false, features = ["ico"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }

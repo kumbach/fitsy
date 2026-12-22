@@ -2,9 +2,9 @@
 A visual astrophotography FIT file viewer used to help visually cull rejected images from a nights capture.
 
 # notes
-This project was spawned to help cull rejected images in a large directory of astrophotograpy files and also to learn the Rust programming language.
+This project was spawned to help quickly cull rejected images in a large directory of astrophotograpy files and also to help me learn the Rust programming language.
 
-The source code is mostly written by Claude and it may stay that way depending how I feel about this new vibe coding era.
+The source code is written in Rust with assistance by Claude AI.
 
 # screens
 Full Image View 

@@ -1138,6 +1138,7 @@ name = "fitsy"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "image",
  "rayon",
  "rfd",
  "trash",
