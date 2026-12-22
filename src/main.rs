@@ -301,10 +301,33 @@ fn move_to_rejects(dir: Option<&Path>, paths: &[PathBuf]) -> Result<(), String> 
     let dir = dir.ok_or("no folder is open")?;
     let rej = dir.join("rejects");
     std::fs::create_dir_all(&rej).map_err(|e| format!("cannot create {}: {e}", rej.display()))?;
+    move_files(&rej, paths)
+}
+
+fn is_rejects_dir(p: &Path) -> bool {
+    p.file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("rejects"))
+        .unwrap_or(false)
+}
+
+/// Files a context-menu action applies to: all highlighted rows if the clicked
+/// row is part of a multi-selection, otherwise just the clicked file.
+fn menu_targets(files: &[PathBuf], highlight: &HashSet<usize>, i: usize) -> Vec<PathBuf> {
+    if highlight.contains(&i) && highlight.len() > 1 {
+        let mut idx: Vec<usize> = highlight.iter().copied().filter(|&k| k < files.len()).collect();
+        idx.sort();
+        idx.into_iter().map(|k| files[k].clone()).collect()
+    } else {
+        vec![files[i].clone()]
+    }
+}
+
+/// Move files into `dest_dir`; name clashes get a _1, _2… suffix.
+fn move_files(dest_dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
     let mut errs = Vec::new();
     for p in paths {
         let name = p.file_name().unwrap_or_default();
-        let mut dest = rej.join(name);
+        let mut dest = dest_dir.join(name);
         let mut n = 1;
         while dest.exists() {
             let stem = p.file_stem().unwrap_or_default().to_string_lossy();
@@ -312,7 +335,7 @@ fn move_to_rejects(dir: Option<&Path>, paths: &[PathBuf]) -> Result<(), String> 
                 Some(ext) => format!("{stem}_{n}.{}", ext.to_string_lossy()),
                 None => format!("{stem}_{n}"),
             };
-            dest = rej.join(alt);
+            dest = dest_dir.join(alt);
             n += 1;
         }
         if std::fs::rename(p, &dest).is_err() {
@@ -520,6 +543,7 @@ struct App {
     scale_pct: f32,   // actual on-screen scale, for display
     drives: Vec<PathBuf>,
     favorites: Vec<PathBuf>,
+    restore_req: Option<Vec<PathBuf>>, // files to move from a rejects folder back to its parent
     recycle_folder_req: Option<PathBuf>, // folder chosen via tree context menu "Move to Recycle Bin"
     children: HashMap<PathBuf, Vec<PathBuf>>, // cached sub-folders of expanded tree nodes
     reveal: Option<PathBuf>,                  // expand tree down to this folder (and scroll to it)
@@ -532,6 +556,7 @@ struct App {
     cols: usize,
     thumb_page_rows: usize, // visible thumbnail rows (for PageUp/PageDown)
     list_page_rows: usize,  // visible file-list rows
+    list_off: f32,          // current scroll offset of the file list
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_failed: HashSet<PathBuf>,
     thumb_gen: Arc<AtomicU64>,
@@ -568,6 +593,7 @@ impl App {
             scale_pct: 100.0,
             drives: list_drives(),
             favorites: load_favorites(),
+            restore_req: None,
             recycle_folder_req: None,
             children: HashMap::new(),
             reveal: None,
@@ -580,6 +606,7 @@ impl App {
             cols: 1,
             thumb_page_rows: 1,
             list_page_rows: 10,
+            list_off: 0.0,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_gen: Arc::new(AtomicU64::new(0)),
@@ -623,6 +650,9 @@ impl App {
 
     fn select(&mut self, i: usize, ctx: &egui::Context) {
         self.sel = Some(i);
+        self.scroll_to_sel = true; // keep the selected file in view (list)
+        self.scroll_thumb = true; // ... and in the thumbnail grid
+        ctx.request_repaint();
         self.generation += 1;
         self.loading = true;
         let (gen, path, tx, ctx) = (self.generation, self.files[i].clone(), self.tx.clone(), ctx.clone());
@@ -765,6 +795,8 @@ impl App {
         }
 
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        let in_rejects = self.dir.as_deref().map(is_rejects_dir).unwrap_or(false);
+        let mut restore_req: Option<Vec<PathBuf>> = None;
         let orig = blue_scrollbar(ui);
         let out = sa.show_rows(ui, cell_h, rows, |ui, range| {
             restore_widget_bg(ui, &orig);
@@ -850,11 +882,28 @@ impl App {
                     if resp.double_clicked() {
                         *open_full = true;
                     }
+                    if in_rejects {
+                        resp.context_menu(|ui| {
+                            let targets = menu_targets(&self.files, &self.highlight, i);
+                            let label = if targets.len() > 1 {
+                                format!("Move {} files to parent folder", targets.len())
+                            } else {
+                                "Move to parent folder".to_string()
+                            };
+                            if ui.button(label).clicked() {
+                                restore_req = Some(targets);
+                                ui.close_menu();
+                            }
+                        });
+                    }
                     resp.on_hover_text(name);
                 }
             }
         });
         self.thumb_off = out.state.offset.y;
+        if restore_req.is_some() {
+            self.restore_req = restore_req;
+        }
     }
 
     /// Re-scan the current folder, keeping selection, checks and thumbnails where possible.
@@ -920,6 +969,21 @@ impl App {
         let np = norm(p);
         self.favorites.retain(|f| norm(f) != np);
         self.save_favorites();
+    }
+
+    /// Move files out of the current "rejects" folder into its parent folder.
+    fn restore_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let Some(parent) = self.dir.as_deref().and_then(|d| d.parent()).map(|p| p.to_path_buf()) else {
+            return;
+        };
+        if let Err(e) = move_files(&parent, &paths) {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Move failed")
+                .set_description(format!("Some files could not be moved:\n{e}"))
+                .show();
+        }
+        self.refresh_files(ctx); // moved files drop out of the list
     }
 
     /// Move a whole folder (the "rejects" folder) to the Windows Recycle Bin, after asking.
@@ -1267,55 +1331,10 @@ impl eframe::App for App {
         let mut set_view: Option<bool> = None; // Some(true) = thumbnails, Some(false) = full image
         let mut open_full = false;
 
-        egui::TopBottomPanel::top("menubar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Open folder…").clicked() {
-                        open = true;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close); // settings are saved on exit
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    if ui.radio(!self.thumb_mode, "Full image").clicked() {
-                        set_view = Some(false);
-                        ui.close_menu();
-                    }
-                    if ui.radio(self.thumb_mode, "Thumbnails").clicked() {
-                        set_view = Some(true);
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("About").clicked() {
-                        self.show_about = true;
-                        ui.close_menu();
-                    }
-                });
-            });
-        });
-
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.separator();
-                let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
-                let label = if cur_sel { "Unselect image" } else { "Select image" };
-                if ui.add_enabled(self.sel.is_some(), egui::Button::new(label)).clicked() {
-                    toggle_cur = true;
-                }
-                let n = self.selected.len();
-                if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
-                    self.selected.clear();
-                }
-                if ui
-                    .add_enabled(n > 0, egui::Button::new(format!("Move {n} to rejects…")))
-                    .clicked()
-                {
-                    recycle = true;
+                if ui.button("About").clicked() {
+                    self.show_about = true;
                 }
                 if !self.status.is_empty() {
                     ui.separator();
@@ -1388,6 +1407,16 @@ impl eframe::App for App {
                             if refresh_icon(ui, true).clicked() {
                                 self.refresh_drives();
                             }
+                            // right-justified: pick any other directory (same as File > Open folder…)
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new("Other…").small())
+                                    .on_hover_text("Open another directory…")
+                                    .clicked()
+                                {
+                                    open = true;
+                                }
+                            });
                         });
                         let orig = blue_scrollbar(ui);
                         egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
@@ -1446,7 +1475,22 @@ impl eframe::App for App {
                 let row_h = ui.spacing().interact_size.y;
                 let orig = blue_scrollbar(ui);
                 let mut list_rows = 0usize;
-                egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
+                let in_rejects = self.dir.as_deref().map(is_rejects_dir).unwrap_or(false);
+                let mut restore_req: Option<Vec<PathBuf>> = None;
+                let mut sa = egui::ScrollArea::vertical().auto_shrink([false; 2]);
+                if self.scroll_to_sel {
+                    if let Some(sel) = self.sel {
+                        let stride = row_h + ui.spacing().item_spacing.y;
+                        let (top, view_h) = (sel as f32 * stride, ui.available_height());
+                        let bottom = top + stride;
+                        if top < self.list_off {
+                            sa = sa.vertical_scroll_offset(top);
+                        } else if bottom > self.list_off + view_h {
+                            sa = sa.vertical_scroll_offset(bottom - view_h);
+                        }
+                    }
+                }
+                let out = sa.show_rows(
                     ui,
                     row_h,
                     self.files.len(),
@@ -1468,13 +1512,28 @@ impl eframe::App for App {
                                 if r.clicked() {
                                     clicked = Some((i, ui.input(|inp| inp.modifiers)));
                                 }
-                                if self.scroll_to_sel && self.sel == Some(i) {
-                                    r.scroll_to_me(None);
+                                if in_rejects {
+                                    r.context_menu(|ui| {
+                                        let targets = menu_targets(&self.files, &self.highlight, i);
+                                        let label = if targets.len() > 1 {
+                                            format!("Move {} files to parent folder", targets.len())
+                                        } else {
+                                            "Move to parent folder".to_string()
+                                        };
+                                        if ui.button(label).clicked() {
+                                            restore_req = Some(targets);
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
                             });
                         }
                     },
                 );
+                self.list_off = out.state.offset.y;
+                if restore_req.is_some() {
+                    self.restore_req = restore_req;
+                }
                 self.scroll_to_sel = false;
                 self.list_page_rows = list_rows.max(1);
             });
@@ -1485,6 +1544,34 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
+                // ── reject handling ──
+                egui::TopBottomPanel::top("reject").resizable(false).show_inside(ui, |ui| {
+                    panel_header(ui, "Reject Handling", |_| {});
+                    ui.horizontal_wrapped(|ui| {
+                        let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
+                        let label = if cur_sel { "Unselect image(s)" } else { "Select image(s)" };
+                        if ui.add_enabled(self.sel.is_some(), egui::Button::new(label)).clicked() {
+                            toggle_cur = true;
+                        }
+                        let n = self.selected.len();
+                        if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
+                            self.selected.clear();
+                        }
+                    });
+                    ui.add_space(20.0);
+                    // the reject button gets its own line
+                    ui.horizontal(|ui| {
+                        let n = self.selected.len();
+                        if ui
+                            .add_enabled(n > 0, egui::Button::new(format!("Move {n} to rejects…")))
+                            .clicked()
+                        {
+                            recycle = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                });
+
                 // ── zoom preview ──
                 egui::TopBottomPanel::top("zoom")
                     .resizable(true)
@@ -1689,6 +1776,9 @@ impl eframe::App for App {
         }
         if recycle {
             self.recycle_selected(ctx);
+        }
+        if let Some(paths) = self.restore_req.take() {
+            self.restore_files(paths, ctx);
         }
 
         // ── About (modal): dim + block everything behind it ──

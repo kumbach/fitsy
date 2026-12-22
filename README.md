@@ -8,9 +8,9 @@ The source code is mostly written by Claude and it may stay that way depending h
 
 # screens
 Full Image View 
-![Full image view](images/full_image_view_screen.png)
+![Full image view](docs/full_image_view_screen.png)
 Thumbnail View
-![Thumbnail view](images/thumbs_view_screen.png)
+![Thumbnail view](docs/thumbs_view_screen.png)
 # tools used
 - Claude ai
 - JetBrains RustRover IDE
