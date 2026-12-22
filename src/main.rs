@@ -16,6 +16,7 @@ struct Card {
 struct Loaded {
     cards: Vec<Card>,
     image: egui::ColorImage,
+    #[allow(dead_code)]
     info: String,
 }
 
@@ -343,12 +344,17 @@ fn scan_dir(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// favorites.txt lives next to the executable (one folder path per line).
-fn favorites_path() -> PathBuf {
+/// A file next to the executable (falls back to the working directory).
+fn exe_dir_file(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("favorites.txt")))
-        .unwrap_or_else(|| PathBuf::from("favorites.txt"))
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// favorites.txt lives next to the executable (one folder path per line).
+fn favorites_path() -> PathBuf {
+    exe_dir_file("favorites.txt")
 }
 
 fn load_favorites() -> Vec<PathBuf> {
@@ -387,11 +393,61 @@ fn is_ancestor(a: &str, b: &str) -> bool {
     b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'\\'
 }
 
+const PANEL_BG: Color32 = Color32::from_gray(40);   // dark gray side-panel background
+const PANEL_TEXT: Color32 = Color32::from_gray(210); // light gray side-panel text
+
+/// Frame for the left/right side panels.
+fn panel_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::side_top_panel(&ctx.style()).fill(PANEL_BG)
+}
+
+/// Dark look for everything inside a side panel (independent of the system theme).
+fn style_dark_panel(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    *v = egui::Visuals::dark();
+    v.panel_fill = PANEL_BG;
+    v.widgets.noninteractive.fg_stroke.color = PANEL_TEXT; // labels
+    v.widgets.inactive.fg_stroke.color = PANEL_TEXT; // list rows, buttons
+}
+
+/// Small circular-arrow "refresh" icon button, drawn with the painter (no font glyph needed).
+fn refresh_icon(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    use std::f32::consts::PI;
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), sense);
+    let painter = ui.painter();
+    if enabled && resp.hovered() {
+        painter.rect_filled(rect, 3.0, Color32::from_black_alpha(45));
+    }
+    let color = if enabled { Color32::BLACK } else { Color32::from_gray(110) };
+    let c = rect.center();
+    let r = 5.5;
+    // clockwise arc with a gap at the top, arrow head at its end
+    let (start, sweep) = (-0.4 * PI, 1.6 * PI);
+    let pts: Vec<egui::Pos2> = (0..=24)
+        .map(|i| {
+            let a = start + sweep * i as f32 / 24.0;
+            c + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, color)));
+    let a = start + sweep;
+    let end = c + egui::vec2(a.cos(), a.sin()) * r;
+    let tangent = egui::vec2(-a.sin(), a.cos());
+    let radial = egui::vec2(a.cos(), a.sin());
+    painter.add(egui::Shape::convex_polygon(
+        vec![end + tangent * 4.5, end + radial * 3.5, end - radial * 3.5],
+        color,
+        egui::Stroke::NONE,
+    ));
+    resp.on_hover_text("Refresh")
+}
+
 /// Panel title: full-width light-blue bar with black bold text; `add_right` adds
 /// extra widgets (e.g. a Refresh button) after the label.
 fn panel_header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
-        .fill(Color32::from_rgb(110, 190, 255))
+        .fill(Color32::from_rgb(190, 190, 190))
         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -420,6 +476,8 @@ fn blue_scrollbar(ui: &mut egui::Ui) -> [Color32; 3] {
     sc.active_handle_opacity = 1.0;
     sc.interact_handle_opacity = 1.0;
     ui.spacing_mut().scroll = sc;
+    // scroll bar track colour: same near-black in every panel, whatever the system theme
+    ui.visuals_mut().extreme_bg_color = Color32::from_gray(10);
     let w = &mut ui.visuals_mut().widgets;
     let orig = [w.inactive.bg_fill, w.hovered.bg_fill, w.active.bg_fill];
     w.inactive.bg_fill = Color32::from_rgb(45, 125, 235);
@@ -434,6 +492,9 @@ fn restore_widget_bg(ui: &mut egui::Ui, o: &[Color32; 3]) {
     w.hovered.bg_fill = o[1];
     w.active.bg_fill = o[2];
 }
+
+/// Zoom Preview levels (percent zoomed in).
+const ZOOM_LEVELS: [u32; 5] = [200, 400, 800, 1600, 3200];
 
 const THUMB: usize = 600; // max thumbnail dimension in pixels (matches slider max)
 
@@ -459,14 +520,18 @@ struct App {
     scale_pct: f32,   // actual on-screen scale, for display
     drives: Vec<PathBuf>,
     favorites: Vec<PathBuf>,
+    recycle_folder_req: Option<PathBuf>, // folder chosen via tree context menu "Move to Recycle Bin"
     children: HashMap<PathBuf, Vec<PathBuf>>, // cached sub-folders of expanded tree nodes
     reveal: Option<PathBuf>,                  // expand tree down to this folder (and scroll to it)
     open_node: Option<String>,                // force this tree node open (normalised path)
     preview_zoom: u32,          // zoom-in percent for the Zoom Preview panel
     preview_focus: egui::Vec2,  // focus point in image UV (0..1)
+    show_about: bool,
     thumb_mode: bool,
     thumb_size: f32, // thumbnail cell width in points (slider)
     cols: usize,
+    thumb_page_rows: usize, // visible thumbnail rows (for PageUp/PageDown)
+    list_page_rows: usize,  // visible file-list rows
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_failed: HashSet<PathBuf>,
     thumb_gen: Arc<AtomicU64>,
@@ -481,7 +546,7 @@ struct App {
 }
 
 impl App {
-    fn new(initial: Option<PathBuf>) -> Self {
+    fn new(initial: Option<PathBuf>, preview_zoom: u32) -> Self {
         let (tx, rx) = channel();
         let (thumb_tx, thumb_rx) = channel();
         App {
@@ -503,14 +568,18 @@ impl App {
             scale_pct: 100.0,
             drives: list_drives(),
             favorites: load_favorites(),
+            recycle_folder_req: None,
             children: HashMap::new(),
             reveal: None,
             open_node: None,
-            preview_zoom: 800,
+            preview_zoom,
             preview_focus: egui::vec2(0.5, 0.5),
+            show_about: false,
             thumb_mode: false,
             thumb_size: 300.0,
             cols: 1,
+            thumb_page_rows: 1,
+            list_page_rows: 10,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_gen: Arc::new(AtomicU64::new(0)),
@@ -546,7 +615,7 @@ impl App {
         self.tex = None;
         self.cards.clear();
         self.reset_view();
-        self.status = format!("{} file(s)", self.files.len());
+        self.status.clear();
         if !self.files.is_empty() {
             self.select_only(0, ctx);
         }
@@ -676,6 +745,7 @@ impl App {
         let avail_w = rect.width() - 14.0; // leave room for the scrollbar
         let cols = ((avail_w / cell_target).floor() as usize).max(1);
         self.cols = cols;
+        self.thumb_page_rows = ((rect.height() / cell_h).floor() as usize).max(1);
         let n = self.files.len();
         let rows = (n + cols - 1) / cols;
         let cell_w = (avail_w / cols as f32).floor();
@@ -822,7 +892,7 @@ impl App {
                 self.sel = None;
                 self.tex = None;
                 self.cards.clear();
-                self.status = "0 file(s)".into();
+                self.status.clear();
             }
         }
     }
@@ -850,6 +920,52 @@ impl App {
         let np = norm(p);
         self.favorites.retain(|f| norm(f) != np);
         self.save_favorites();
+    }
+
+    /// Move a whole folder (the "rejects" folder) to the Windows Recycle Bin, after asking.
+    fn recycle_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let yes = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Move to Recycle Bin")
+            .set_description(format!(
+                "Move the folder \"{}\" and everything in it to the Recycle Bin?",
+                dir.display()
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+        if !yes {
+            return;
+        }
+        if let Err(e) = trash::delete(&dir) {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Move to Recycle Bin failed")
+                .set_description(format!("{e}"))
+                .show();
+            return;
+        }
+        let nr = norm(&dir);
+        let inside = |p: &Path| {
+            let n = norm(p);
+            n == nr || is_ancestor(&nr, &n)
+        };
+        // forget cached listings of the folder and of its parent
+        self.children.retain(|k, _| !inside(k.as_path()));
+        if let Some(parent) = dir.parent() {
+            self.children.remove(parent);
+        }
+        let before = self.favorites.len();
+        self.favorites.retain(|f| !inside(f.as_path()));
+        if self.favorites.len() != before {
+            self.save_favorites();
+        }
+        // if we were looking at the deleted folder, go up to its parent
+        if self.dir.as_deref().map(inside).unwrap_or(false) {
+            if let Some(parent) = dir.parent() {
+                self.set_dir(parent.to_path_buf(), ctx);
+            }
+        }
     }
 
     fn refresh_drives(&mut self) {
@@ -880,6 +996,10 @@ impl App {
         let is_cur = self.dir.as_ref().map(|d| norm(d) == np).unwrap_or(false);
         let scroll_here = is_cur && self.reveal.is_some();
         let is_fav = self.favorites.iter().any(|f| norm(f) == np);
+        let is_rejects = path
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("rejects"))
+            .unwrap_or(false);
 
         state
             .show_header(ui, |ui| {
@@ -899,6 +1019,14 @@ impl App {
                     } else if ui.button("Add to favorites").clicked() {
                         *fav_req = Some((path.to_path_buf(), true));
                         ui.close_menu();
+                    }
+                    // a folder named "rejects" can be thrown away from here
+                    if is_rejects {
+                        ui.separator();
+                        if ui.button("Move to Recycle Bin").clicked() {
+                            self.recycle_folder_req = Some(path.to_path_buf());
+                            ui.close_menu();
+                        }
                     }
                 });
             })
@@ -978,7 +1106,7 @@ impl App {
                 self.sel = None;
                 self.tex = None;
                 self.cards.clear();
-                self.status = "No files".into();
+                self.status.clear();
             }
         }
     }
@@ -991,6 +1119,7 @@ impl eframe::App for App {
         if let Some(d) = &self.dir {
             storage.set_string("last_dir", d.to_string_lossy().into_owned());
         }
+        storage.set_string("preview_zoom", self.preview_zoom.to_string());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1014,7 +1143,7 @@ impl eframe::App for App {
                     };
                     self.tex = Some(ctx.load_texture("img", l.image, opts));
                     self.cards = l.cards;
-                    self.status = l.info;
+                    self.status.clear(); // status only reports errors
                 }
                 Err(e) => {
                     self.tex = None;
@@ -1061,14 +1190,39 @@ impl eframe::App for App {
                 i.key_pressed(Key::Enter),
             )
         });
-        if enter && self.thumb_mode {
+        if enter && self.thumb_mode && !self.show_about {
             self.thumb_mode = false;
         }
         let shift = ctx.input(|i| i.modifiers.shift);
-        if let Some(s) = self.sel {
+        let (pgup, pgdn, home, end, ctrl) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::PageDown),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+                i.modifiers.ctrl || i.modifiers.command,
+            )
+        });
+        if let Some(s) = self.sel.filter(|_| !self.show_about) {
             // in the thumbnail grid Up/Down move by a row, Left/Right by one image
             let vs = if self.thumb_mode { self.cols.max(1) } else { 1 };
-            let target = if down && s + vs < self.files.len() {
+            let last = self.files.len() - 1;
+            // PageUp/PageDown: one screenful (rows x columns in the grid, rows in the list)
+            let page = if self.thumb_mode {
+                self.thumb_page_rows * self.cols.max(1)
+            } else {
+                self.list_page_rows
+            }
+                .max(1);
+            let target = if ctrl && home {
+                Some(0)
+            } else if ctrl && end {
+                Some(last)
+            } else if pgdn {
+                Some((s + page).min(last))
+            } else if pgup {
+                Some(s.saturating_sub(page))
+            } else if down && s + vs < self.files.len() {
                 Some(s + vs)
             } else if up && s >= vs {
                 Some(s - vs)
@@ -1079,7 +1233,7 @@ impl eframe::App for App {
             } else {
                 None
             };
-            if let Some(t) = target {
+            if let Some(t) = target.filter(|&t| t != s) {
                 if shift {
                     self.extend_to(t, ctx);
                 } else {
@@ -1094,31 +1248,45 @@ impl eframe::App for App {
         }
 
         let mut open = false;
-        let mut recycle = del && !self.selected.is_empty();
+        let mut recycle = del && !self.selected.is_empty() && !self.show_about;
         let mut toggle_cur = false;
-        let mut toggle_view = false;
+        let mut set_view: Option<bool> = None; // Some(true) = thumbnails, Some(false) = full image
         let mut open_full = false;
+
+        egui::TopBottomPanel::top("menubar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open folder…").clicked() {
+                        open = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close); // settings are saved on exit
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.radio(!self.thumb_mode, "Full image").clicked() {
+                        set_view = Some(false);
+                        ui.close_menu();
+                    }
+                    if ui.radio(self.thumb_mode, "Thumbnails").clicked() {
+                        set_view = Some(true);
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About").clicked() {
+                        self.show_about = true;
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open folder…").clicked() {
-                    open = true;
-                }
-                ui.separator();
-                if ui.button("Reset view").clicked() {
-                    self.reset_view();
-                }
-                let view_label = if self.thumb_mode { "Full image" } else { "Thumbnails" };
-                if ui.button(view_label).clicked() {
-                    toggle_view = true;
-                }
-                if self.thumb_mode {
-                    ui.add(
-                        egui::Slider::new(&mut self.thumb_size, 200.0..=600.0)
-                            .show_value(false)
-                            .text("Thumbnail size"),
-                    );
-                }
                 ui.separator();
                 let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
                 let label = if cur_sel { "Unselect image" } else { "Select image" };
@@ -1135,13 +1303,9 @@ impl eframe::App for App {
                 {
                     recycle = true;
                 }
-                ui.separator();
-                if let Some(d) = &self.dir {
-                    ui.label(d.display().to_string());
-                }
-                ui.label(&self.status);
-                if self.tex.is_some() {
-                    ui.label(format!("{:.0}%", self.scale_pct));
+                if !self.status.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(220, 60, 60)));
                 }
                 if self.loading {
                     ui.spinner();
@@ -1154,7 +1318,9 @@ impl eframe::App for App {
         egui::SidePanel::left("files")
             .resizable(true)
             .default_width(320.0)
+            .frame(panel_frame(ctx))
             .show(ctx, |ui| {
+                style_dark_panel(ui);
                 // ── favorites ──
                 let mut fav_pick: Option<PathBuf> = None;
                 let mut fav_remove: Option<PathBuf> = None;
@@ -1205,7 +1371,7 @@ impl eframe::App for App {
                     .min_height(60.0)
                     .show_inside(ui, |ui| {
                         panel_header(ui, "Folders", |ui| {
-                            if ui.small_button("Refresh").clicked() {
+                            if refresh_icon(ui, true).clicked() {
                                 self.refresh_drives();
                             }
                         });
@@ -1224,6 +1390,9 @@ impl eframe::App for App {
                     });
                 self.reveal = None;
                 self.open_node = None;
+                if let Some(d) = self.recycle_folder_req.take() {
+                    self.recycle_folder(d, ctx);
+                }
                 if let Some((d, add)) = fav_req {
                     if add {
                         self.add_favorite(d);
@@ -1242,24 +1411,26 @@ impl eframe::App for App {
                     let total = self.files.len();
                     let done = (self.thumbs.len() + self.thumb_failed.len()).min(total);
                     ui.add_space(2.0);
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32)
-                            .fill(Color32::from_rgb(110, 190, 255))
-                            .text(
-                                egui::RichText::new(format!("Thumbnails {done} / {total}"))
-                                    .color(Color32::from_gray(20)),
-                            ),
-                    );
+                    // light track + dark text, so the label is readable over both the
+                    // filled (light blue) and the unfilled part of the bar
+                    ui.scope(|ui| {
+                        ui.visuals_mut().extreme_bg_color = Color32::from_gray(215);
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / total as f32)
+                                .fill(Color32::from_rgb(110, 190, 255))
+                                .text(
+                                    egui::RichText::new(format!("Thumbnails {done} / {total}"))
+                                        .color(Color32::from_gray(20)),
+                                ),
+                        );
+                    });
                     ui.add_space(2.0);
                 }
 
                 // ── file list ──
                 let mut refresh_files = false;
                 panel_header(ui, "Files", |ui| {
-                    if ui
-                        .add_enabled(self.dir.is_some(), egui::Button::new("Refresh").small())
-                        .clicked()
-                    {
+                    if refresh_icon(ui, self.dir.is_some()).clicked() {
                         refresh_files = true;
                     }
                 });
@@ -1268,12 +1439,14 @@ impl eframe::App for App {
                 }
                 let row_h = ui.spacing().interact_size.y;
                 let orig = blue_scrollbar(ui);
+                let mut list_rows = 0usize;
                 egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(
                     ui,
                     row_h,
                     self.files.len(),
                     |ui, range| {
                         restore_widget_bg(ui, &orig);
+                        list_rows = range.len();
                         for i in range {
                             let name = self.files[i]
                                 .file_name()
@@ -1297,12 +1470,15 @@ impl eframe::App for App {
                     },
                 );
                 self.scroll_to_sel = false;
+                self.list_page_rows = list_rows.max(1);
             });
 
         egui::SidePanel::right("props")
             .resizable(true)
             .default_width(380.0)
+            .frame(panel_frame(ctx))
             .show(ctx, |ui| {
+                style_dark_panel(ui);
                 // ── zoom preview ──
                 egui::TopBottomPanel::top("zoom")
                     .resizable(true)
@@ -1311,7 +1487,7 @@ impl eframe::App for App {
                     .show_inside(ui, |ui| {
                         panel_header(ui, "Zoom Preview", |_| {});
                         ui.horizontal(|ui| {
-                            for v in [200, 400, 800, 1600, 3200] {
+                            for v in ZOOM_LEVELS {
                                 if ui.selectable_label(self.preview_zoom == v, format!("{v}%")).clicked() {
                                     self.preview_zoom = v;
                                 }
@@ -1356,6 +1532,20 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        // thumbnail size slider: bar below the thumbnails (between the side panels)
+        if self.thumb_mode {
+            egui::TopBottomPanel::bottom("thumb_size")
+                .frame(panel_frame(ctx))
+                .show(ctx, |ui| {
+                    style_dark_panel(ui);
+                    ui.horizontal(|ui| {
+                        ui.label("Thumbnail size");
+                        ui.spacing_mut().slider_width = 220.0;
+                        ui.add(egui::Slider::new(&mut self.thumb_size, 200.0..=600.0).show_value(false));
+                    });
+                });
+        }
 
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             if self.thumb_mode {
@@ -1413,6 +1603,23 @@ impl eframe::App for App {
                     Color32::WHITE,
                 );
             }
+
+            // "Reset view" lives on the image itself (top-left corner)
+            let btn = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(86.0, 24.0));
+            if ui.put(btn, egui::Button::new("Reset view")).clicked() {
+                self.reset_view();
+            }
+            if self.tex.is_some() {
+                let pct = egui::Rect::from_min_size(btn.min + egui::vec2(0.0, 28.0), egui::vec2(btn.width(), 20.0));
+                ui.painter().rect_filled(pct, 3.0, Color32::from_black_alpha(150));
+                ui.painter().text(
+                    pct.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", self.scale_pct),
+                    egui::FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+            }
         });
 
         // deferred actions
@@ -1447,14 +1654,50 @@ impl eframe::App for App {
         if open_full {
             self.thumb_mode = false;
         }
-        if toggle_view {
-            self.thumb_mode = !self.thumb_mode;
-            if self.thumb_mode {
-                self.scroll_thumb = true;
+        if let Some(thumbs) = set_view {
+            if thumbs != self.thumb_mode {
+                self.thumb_mode = thumbs;
+                if thumbs {
+                    self.scroll_thumb = true;
+                }
             }
         }
         if recycle {
             self.recycle_selected(ctx);
+        }
+
+        // ── About (modal): dim + block everything behind it ──
+        if self.show_about {
+            egui::Area::new(egui::Id::new("about_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                    ui.allocate_rect(screen, egui::Sense::click_and_drag());
+                });
+            let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+            egui::Window::new("About")
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.heading("Fitsy");
+                        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                        ui.add_space(6.0);
+                        ui.label("Author: Kevin Umbach");
+                        ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
+                        ui.add_space(8.0);
+                        if ui.button("OK").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.show_about = false;
+            }
         }
     }
 }
@@ -1462,10 +1705,12 @@ impl eframe::App for App {
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 850.0]),
+        // window position, panel sizes and last folder: settings.cfg next to the exe
+        persistence_path: Some(exe_dir_file("settings.cfg")),
         ..Default::default()
     };
     eframe::run_native(
-        "FIT Viewer",
+        "Fitsy",
         opts,
         Box::new(|cc| {
             // reopen the folder from last time (if it still exists)
@@ -1474,7 +1719,14 @@ fn main() -> eframe::Result<()> {
                 .and_then(|s| s.get_string("last_dir"))
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir());
-            Ok(Box::new(App::new(initial)))
+            // zoom preview level from last time (default 400%)
+            let zoom = cc
+                .storage
+                .and_then(|s| s.get_string("preview_zoom"))
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|v| ZOOM_LEVELS.contains(v))
+                .unwrap_or(400);
+            Ok(Box::new(App::new(initial, zoom)))
         }),
     )
 }
