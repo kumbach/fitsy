@@ -550,7 +550,6 @@ struct App {
     open_node: Option<String>,                // force this tree node open (normalised path)
     preview_zoom: u32,          // zoom-in percent for the Zoom Preview panel
     preview_focus: egui::Vec2,  // focus point in image UV (0..1)
-    show_about: bool,
     thumb_mode: bool,
     thumb_size: f32, // thumbnail cell width in points (slider)
     cols: usize,
@@ -600,7 +599,6 @@ impl App {
             open_node: None,
             preview_zoom,
             preview_focus: egui::vec2(0.5, 0.5),
-            show_about: false,
             thumb_mode: false,
             thumb_size: 300.0,
             cols: 1,
@@ -1259,16 +1257,14 @@ impl eframe::App for App {
             let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
             (plain && i.key_pressed(Key::Num1), plain && i.key_pressed(Key::Num2))
         });
-        if !self.show_about {
-            if key1 && self.thumb_mode {
-                self.thumb_mode = false;
-            }
-            if key2 && !self.thumb_mode {
-                self.thumb_mode = true;
-                self.scroll_thumb = true;
-            }
+        if key1 && self.thumb_mode {
+            self.thumb_mode = false;
         }
-        if enter && self.thumb_mode && !self.show_about {
+        if key2 && !self.thumb_mode {
+            self.thumb_mode = true;
+            self.scroll_thumb = true;
+        }
+        if enter && self.thumb_mode {
             self.thumb_mode = false;
         }
         let shift = ctx.input(|i| i.modifiers.shift);
@@ -1281,7 +1277,7 @@ impl eframe::App for App {
                 i.modifiers.ctrl || i.modifiers.command,
             )
         });
-        if let Some(s) = self.sel.filter(|_| !self.show_about) {
+        if let Some(s) = self.sel {
             // in the thumbnail grid Up/Down move by a row, Left/Right by one image
             let vs = if self.thumb_mode { self.cols.max(1) } else { 1 };
             let last = self.files.len() - 1;
@@ -1326,25 +1322,10 @@ impl eframe::App for App {
         }
 
         let mut open = false;
-        let mut recycle = del && !self.selected.is_empty() && !self.show_about;
+        let mut recycle = del && !self.selected.is_empty();
         let mut toggle_cur = false;
         let mut set_view: Option<bool> = None; // Some(true) = thumbnails, Some(false) = full image
         let mut open_full = false;
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("About").clicked() {
-                    self.show_about = true;
-                }
-                if !self.status.is_empty() {
-                    ui.separator();
-                    ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(220, 60, 60)));
-                }
-                if self.loading {
-                    ui.spinner();
-                }
-            });
-        });
 
         let mut clicked = None;
         let mut toggled = None;
@@ -1354,6 +1335,37 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
+                // ── about (bottom of the left panel, below the Files list) ──
+                egui::TopBottomPanel::bottom("about").resizable(false).show_inside(ui, |ui| {
+                    panel_header(ui, "About Fitsy", |_| {});
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("Author: Kevin Umbach");
+                    ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
+                    ui.add_space(2.0);
+                });
+
+                // ── reject handling ──
+                egui::TopBottomPanel::bottom("reject").resizable(false).show_inside(ui, |ui| {
+                    panel_header(ui, "Reject Handling", |_| {});
+                    ui.horizontal(|ui| {
+                        let n = self.selected.len();
+                        if ui.add_enabled(n > 0, egui::Button::new("Clear All Selections")).clicked() {
+                            self.selected.clear();
+                        }
+                    });
+                    // the reject button gets its own line
+                    ui.horizontal(|ui| {
+                        let n = self.selected.len();
+                        if ui
+                            .add_enabled(n > 0, egui::Button::new(format!("Move {n} to rejects…")))
+                            .clicked()
+                        {
+                            recycle = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                });
+
                 // ── favorites ──
                 let mut fav_pick: Option<PathBuf> = None;
                 let mut fav_remove: Option<PathBuf> = None;
@@ -1554,28 +1566,6 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
-                // ── reject handling ──
-                egui::TopBottomPanel::top("reject").resizable(false).show_inside(ui, |ui| {
-                    panel_header(ui, "Reject Handling", |_| {});
-                    ui.horizontal(|ui| {
-                        let n = self.selected.len();
-                        if ui.add_enabled(n > 0, egui::Button::new("Clear All Selections")).clicked() {
-                            self.selected.clear();
-                        }
-                    });
-                    // the reject button gets its own line
-                    ui.horizontal(|ui| {
-                        let n = self.selected.len();
-                        if ui
-                            .add_enabled(n > 0, egui::Button::new(format!("Move {n} to rejects…")))
-                            .clicked()
-                        {
-                            recycle = true;
-                        }
-                    });
-                    ui.add_space(2.0);
-                });
-
                 // ── zoom preview ──
                 egui::TopBottomPanel::top("zoom")
                     .resizable(true)
@@ -1613,7 +1603,23 @@ impl eframe::App for App {
                         }
                     });
 
-                panel_header(ui, "METADATA", |_| {});
+                panel_header(ui, "METADATA", |ui| {
+                    // right-justified: copy every header card to the clipboard
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.cards.is_empty(), egui::Button::new("Copy").small())
+                            .on_hover_text("Copy all metadata to the clipboard")
+                            .clicked()
+                        {
+                            let text: String = self
+                                .cards
+                                .iter()
+                                .map(|c| format!("{} = {}\n", c.key, c.value))
+                                .collect();
+                            ui.ctx().copy_text(text);
+                        }
+                    });
+                });
                 let orig = blue_scrollbar(ui);
                 egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
                     restore_widget_bg(ui, &orig);
@@ -1660,6 +1666,32 @@ impl eframe::App for App {
                             });
                         }
                     });
+                });
+        }
+
+        // error text / loading spinner now float over the top-right of the centre area
+        if !self.status.is_empty() || self.loading {
+            let r = ctx.available_rect();
+            egui::Area::new(egui::Id::new("status_overlay"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(r.right_top() + egui::vec2(-12.0, 8.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_black_alpha(170))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if !self.status.is_empty() {
+                                    ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(255, 110, 110)));
+                                }
+                                if self.loading {
+                                    ui.spinner();
+                                }
+                            });
+                        });
                 });
         }
 
@@ -1785,39 +1817,6 @@ impl eframe::App for App {
             self.restore_files(paths, ctx);
         }
 
-        // ── About (modal): dim + block everything behind it ──
-        if self.show_about {
-            egui::Area::new(egui::Id::new("about_backdrop"))
-                .order(egui::Order::Middle)
-                .fixed_pos(egui::Pos2::ZERO)
-                .show(ctx, |ui| {
-                    let screen = ctx.screen_rect();
-                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
-                    ui.allocate_rect(screen, egui::Sense::click_and_drag());
-                });
-            let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
-            egui::Window::new("About")
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.heading("Fitsy");
-                        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                        ui.add_space(6.0);
-                        ui.label("Author: Kevin Umbach");
-                        ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
-                        ui.add_space(8.0);
-                        if ui.button("OK").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if close {
-                self.show_about = false;
-            }
-        }
     }
 }
 
