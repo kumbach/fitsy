@@ -789,7 +789,7 @@ impl App {
                     let bg = if hl {
                         vis.selection.bg_fill
                     } else if resp.hovered() {
-                        vis.widgets.hovered.bg_fill
+                        Color32::from_gray(58)
                     } else {
                         Color32::from_gray(34)
                     };
@@ -1190,6 +1190,20 @@ impl eframe::App for App {
                 i.key_pressed(Key::Enter),
             )
         });
+        // 1 = full image view, 2 = thumbnail view
+        let (key1, key2) = ctx.input(|i| {
+            let plain = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            (plain && i.key_pressed(Key::Num1), plain && i.key_pressed(Key::Num2))
+        });
+        if !self.show_about {
+            if key1 && self.thumb_mode {
+                self.thumb_mode = false;
+            }
+            if key2 && !self.thumb_mode {
+                self.thumb_mode = true;
+                self.scroll_thumb = true;
+            }
+        }
         if enter && self.thumb_mode && !self.show_about {
             self.thumb_mode = false;
         }
@@ -1406,33 +1420,25 @@ impl eframe::App for App {
                     self.reveal = None; // don't scroll the tree when the click came from it
                 }
 
-                // ── thumbnail progress (directly under the folder tree) ──
-                if !self.files.is_empty() && (self.thumbs_started || !self.thumbs.is_empty()) {
-                    let total = self.files.len();
-                    let done = (self.thumbs.len() + self.thumb_failed.len()).min(total);
-                    ui.add_space(2.0);
-                    // light track + dark text, so the label is readable over both the
-                    // filled (light blue) and the unfilled part of the bar
-                    ui.scope(|ui| {
-                        ui.visuals_mut().extreme_bg_color = Color32::from_gray(215);
-                        ui.add(
-                            egui::ProgressBar::new(done as f32 / total as f32)
-                                .fill(Color32::from_rgb(110, 190, 255))
-                                .text(
-                                    egui::RichText::new(format!("Thumbnails {done} / {total}"))
-                                        .color(Color32::from_gray(20)),
-                                ),
-                        );
-                    });
-                    ui.add_space(2.0);
-                }
-
                 // ── file list ──
                 let mut refresh_files = false;
-                panel_header(ui, "Files", |ui| {
+                let files_title = format!("Files ({})", self.files.len());
+                panel_header(ui, &files_title, |ui| {
                     if refresh_icon(ui, self.dir.is_some()).clicked() {
                         refresh_files = true;
                     }
+                    // full image <-> thumbnails toggle, right-justified (keys: 1 = full, 2 = thumbnails)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // the label shows the CURRENT view; clicking switches to the other one
+                        let (label, tip) = if self.thumb_mode {
+                            ("Thumbnails", "Thumbnail view. Click to switch to the full image view (1)")
+                        } else {
+                            ("Full image", "Full image view. Click to switch to the thumbnail view (2)")
+                        };
+                        if ui.add(egui::Button::new(label).small()).on_hover_text(tip).clicked() {
+                            set_view = Some(!self.thumb_mode);
+                        }
+                    });
                 });
                 if refresh_files {
                     self.refresh_files(ctx);
@@ -1535,6 +1541,8 @@ impl eframe::App for App {
 
         // thumbnail size slider: bar below the thumbnails (between the side panels)
         if self.thumb_mode {
+            let total = self.files.len();
+            let done = (self.thumbs.len() + self.thumb_failed.len()).min(total);
             egui::TopBottomPanel::bottom("thumb_size")
                 .frame(panel_frame(ctx))
                 .show(ctx, |ui| {
@@ -1543,6 +1551,23 @@ impl eframe::App for App {
                         ui.label("Thumbnail size");
                         ui.spacing_mut().slider_width = 220.0;
                         ui.add(egui::Slider::new(&mut self.thumb_size, 200.0..=600.0).show_value(false));
+                        // thumbnail loading progress: hidden once everything is loaded
+                        if total > 0 && done < total {
+                            ui.add_space(16.0);
+                            // light track + dark text, readable over the filled and unfilled parts
+                            ui.scope(|ui| {
+                                ui.visuals_mut().extreme_bg_color = Color32::from_gray(215);
+                                ui.add(
+                                    egui::ProgressBar::new(done as f32 / total as f32)
+                                        .desired_width(ui.available_width())
+                                        .fill(Color32::from_rgb(110, 190, 255))
+                                        .text(
+                                            egui::RichText::new(format!("Thumbnails {done} / {total}"))
+                                                .color(Color32::from_gray(20)),
+                                        ),
+                                );
+                            });
+                        }
                     });
                 });
         }
