@@ -2,6 +2,7 @@
 name = "fitsy"
 version = "0.3.0"
 edition = "2021"
+license = "GPL-3.0-only"
 
 [dependencies]
 eframe = { version = "0.29", features = ["persistence"] }
