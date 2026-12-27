@@ -508,6 +508,30 @@ fn refresh_icon(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     resp.on_hover_text("Refresh")
 }
 
+const VIEW_ICON: f32 = 28.0;
+
+/// Square button drawn over the image: corner brackets around a block ("fit"),
+/// or arrows pointing into the corners ("fill").
+fn view_icon(ui: &mut egui::Ui, min: egui::Pos2, fill: bool, tip: &str) -> egui::Response {
+    use egui::vec2;
+    let rect = egui::Rect::from_min_size(min, egui::Vec2::splat(VIEW_ICON));
+    let resp = ui.put(rect, egui::Button::new("").min_size(rect.size()));
+    let stroke = egui::Stroke::new(1.6_f32, PANEL_TEXT);
+    let (c, painter) = (rect.center(), ui.painter());
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = c + vec2(sx, sy) * 8.0;
+        painter.line_segment([corner, corner - vec2(sx * 5.0, 0.0)], stroke);
+        painter.line_segment([corner, corner - vec2(0.0, sy * 5.0)], stroke);
+        if fill {
+            painter.line_segment([corner, c + vec2(sx, sy) * 2.5], stroke);
+        }
+    }
+    if !fill {
+        painter.rect_filled(egui::Rect::from_center_size(c, vec2(6.0, 8.0)), 0.0, PANEL_TEXT);
+    }
+    resp.on_hover_text(tip)
+}
+
 /// Panel title: full-width light-blue bar with black bold text; `add_right` adds
 /// extra widgets (e.g. a Refresh button) after the label.
 fn panel_header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui::Ui)) {
@@ -558,10 +582,57 @@ fn restore_widget_bg(ui: &mut egui::Ui, o: &[Color32; 3]) {
     w.active.bg_fill = o[2];
 }
 
-/// Zoom Preview levels (percent zoomed in).
+/// Zoom Inspector levels (percent zoomed in).
 const ZOOM_LEVELS: [u32; 5] = [200, 400, 800, 1600, 3200];
 
 const THUMB: usize = 600; // max thumbnail dimension in pixels (matches slider max)
+
+// thumbnail card layout, in points
+const CARD_PAD: f32 = 6.0; // around the image
+const CARD_CAPTION: f32 = 40.0; // two caption lines below the image
+const CARD_GAP: f32 = 8.0; // between cards
+const GRID_MARGIN: f32 = 5.0; // left of the first column
+
+const ACCENT: Color32 = Color32::from_rgb(60, 130, 235); // border of checked thumbnails
+const DANGER: Color32 = Color32::from_rgb(255, 110, 110);
+
+/// Capture time from a `YYYYMMDD-HHMMSS` stamp in the file name, e.g. "20 Dec 01:02:48".
+fn capture_label(name: &str) -> Option<String> {
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    name.as_bytes().windows(15).find_map(|w| {
+        let is_stamp = w.iter().enumerate().all(|(i, c)| {
+            if i == 8 { matches!(c, b'-' | b'_' | b'T') } else { c.is_ascii_digit() }
+        });
+        if !is_stamp {
+            return None;
+        }
+        let num = |i: usize| ((w[i] - b'0') * 10 + (w[i + 1] - b'0')) as usize;
+        let (mon, day, h, m, sec) = (num(4), num(6), num(9), num(11), num(13));
+        if !(1..=12).contains(&mon) || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 59 {
+            return None;
+        }
+        Some(format!("{day} {} {h:02}:{m:02}:{sec:02}", MONTHS[mon - 1]))
+    })
+}
+
+#[cfg(test)]
+mod capture_label_tests {
+    use super::capture_label;
+
+    #[test]
+    fn reads_stamp_from_name() {
+        let label = capture_label("Light_IC 434 Horsehead Nebula_60.0s_LP_20261220-002042.fit");
+        assert_eq!(label.as_deref(), Some("20 Dec 00:20:42"));
+    }
+
+    #[test]
+    fn ignores_names_without_valid_stamp() {
+        for name in ["m42.fit", "", "Light_20261320-002042.fit", "Light_20261220-992042.fit", "né_2026.fit"] {
+            assert_eq!(capture_label(name), None, "{name}");
+        }
+    }
+}
 
 type Msg = (u64, Result<Loaded, String>);
 type ThumbMsg = (u64, PathBuf, Option<egui::ColorImage>);
@@ -579,7 +650,6 @@ struct App {
     status: String,
     generation: u64,
     loading: bool,
-    scroll_to_sel: bool,
     zoom: f32,        // 1.0 = fit to window
     offset: egui::Vec2, // pan offset in screen pixels
     scale_pct: f32,   // actual on-screen scale, for display
@@ -590,14 +660,14 @@ struct App {
     children: HashMap<PathBuf, Vec<PathBuf>>, // cached sub-folders of expanded tree nodes
     reveal: Option<PathBuf>,                  // expand tree down to this folder (and scroll to it)
     open_node: Option<String>,                // force this tree node open (normalised path)
-    preview_zoom: u32,          // zoom-in percent for the Zoom Preview panel
+    preview_zoom: u32,          // zoom-in percent for the Zoom Inspector panel
     preview_focus: egui::Vec2,  // focus point in image UV (0..1)
     thumb_mode: bool,
-    thumb_size: f32, // thumbnail cell width in points (slider)
+    thumb_size: f32, // longer side of a thumbnail image in points (slider)
+    thumb_aspect: Option<f32>, // width / height of the folder's images (from the first one decoded)
+    file_sizes: HashMap<PathBuf, Option<u64>>, // bytes, looked up as thumbnails become visible
     cols: usize,
     thumb_page_rows: usize, // visible thumbnail rows (for PageUp/PageDown)
-    list_page_rows: usize,  // visible file-list rows
-    list_off: f32,          // current scroll offset of the file list
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_failed: HashSet<PathBuf>,
     thumb_gen: Arc<AtomicU64>,
@@ -628,7 +698,6 @@ impl App {
             status: String::new(),
             generation: 0,
             loading: false,
-            scroll_to_sel: false,
             zoom: 1.0,
             offset: egui::Vec2::ZERO,
             scale_pct: 100.0,
@@ -641,12 +710,12 @@ impl App {
             open_node: None,
             preview_zoom,
             preview_focus: egui::vec2(0.5, 0.5),
-            thumb_mode: false,
-            thumb_size: 300.0,
+            thumb_mode: true,
+            thumb_size: 220.0,
+            thumb_aspect: None,
+            file_sizes: HashMap::new(),
             cols: 1,
             thumb_page_rows: 1,
-            list_page_rows: 10,
-            list_off: 0.0,
             thumbs: HashMap::new(),
             thumb_failed: HashSet::new(),
             thumb_gen: Arc::new(AtomicU64::new(0)),
@@ -670,6 +739,7 @@ impl App {
         let files = scan_dir(&dir);
         self.reveal = Some(dir.clone());
         self.dir = Some(dir);
+        self.thumb_mode = true; // a newly opened folder starts with its thumbnails
         self.files = files;
         self.sel = None;
         self.selected.clear();
@@ -678,6 +748,8 @@ impl App {
         self.thumb_gen.fetch_add(1, Ordering::SeqCst); // cancels running thumbnail worker
         self.thumbs.clear();
         self.thumb_failed.clear();
+        self.thumb_aspect = None;
+        self.file_sizes.clear();
         self.thumbs_started = false;
         self.tex = None;
         self.cards.clear();
@@ -690,8 +762,7 @@ impl App {
 
     fn select(&mut self, i: usize, ctx: &egui::Context) {
         self.sel = Some(i);
-        self.scroll_to_sel = true; // keep the selected file in view (list)
-        self.scroll_thumb = true; // ... and in the thumbnail grid
+        self.scroll_thumb = true; // keep the selected file in view in the thumbnail grid
         ctx.request_repaint();
         self.generation += 1;
         self.loading = true;
@@ -718,6 +789,20 @@ impl App {
         let (a, b) = (self.anchor.min(i), self.anchor.max(i));
         self.highlight = (a..=b).collect();
         self.select(i, ctx);
+    }
+
+    /// Full view: reject (check) or keep (uncheck) the current image, then go to the next one.
+    fn mark_and_advance(&mut self, reject: bool, ctx: &egui::Context) {
+        let Some(i) = self.sel else { return };
+        let path = self.files[i].clone();
+        if reject {
+            self.selected.insert(path);
+        } else {
+            self.selected.remove(&path);
+        }
+        if i + 1 < self.files.len() {
+            self.select_only(i + 1, ctx);
+        }
     }
 
     /// Space: check every highlighted file (or uncheck them all if they are all checked).
@@ -799,6 +884,89 @@ impl App {
         }));
     }
 
+    /// File name, navigation and selection above the full image.
+    fn full_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let title = self
+            .sel
+            .and_then(|i| self.files[i].file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: GRID_MARGIN, right: 0.0, top: 6.0, bottom: 6.0 })
+            .show(ui, |ui| {
+                panel_header(ui, &title, |_| {});
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Back").small()).on_hover_text("Back to the thumbnails (Esc)").clicked() {
+                        self.thumb_mode = true;
+                        self.scroll_thumb = true;
+                    }
+                    let Some(i) = self.sel else { return };
+                    let n = self.files.len();
+                    ui.add_space(12.0);
+                    if ui.add_enabled(i > 0, egui::Button::new("Previous").small()).clicked() {
+                        self.select_only(i - 1, ctx);
+                    }
+                    if ui.add_enabled(i + 1 < n, egui::Button::new("Next").small()).clicked() {
+                        self.select_only(i + 1, ctx);
+                    }
+                    ui.weak(format!("{} of {n}", i + 1));
+                    ui.add_space(12.0);
+                    let mut checked = self.selected.contains(&self.files[i]);
+                    if ui.checkbox(&mut checked, "Select").changed() {
+                        self.toggle(i);
+                    }
+                    ui.add_space(12.0);
+                    let button = |ui: &mut egui::Ui, text, tip| {
+                        ui.add(egui::Button::new(text).small()).on_hover_text(tip).clicked()
+                    };
+                    if button(ui, "R - Reject", "Select this image and go to the next one") {
+                        self.mark_and_advance(true, ctx);
+                    }
+                    if button(ui, "K - Keep", "Unselect this image and go to the next one") {
+                        self.mark_and_advance(false, ctx);
+                    }
+                    if self.tex.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            ui.weak(format!("{:.0}%", self.scale_pct));
+                        });
+                    }
+                });
+            });
+    }
+
+    /// Folder title and selection buttons above the thumbnail grid.
+    fn thumb_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, recycle: &mut bool) {
+        let mut refresh = false;
+        let title = self
+            .dir
+            .as_deref()
+            .map(|d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: GRID_MARGIN, right: 0.0, top: 6.0, bottom: 6.0 })
+            .show(ui, |ui| {
+                panel_header(ui, &title, |ui| refresh = refresh_icon(ui, self.dir.is_some()).clicked());
+                ui.horizontal(|ui| {
+                    let n = self.selected.len();
+                    let all = n == self.files.len();
+                    if ui.add_enabled(!all, egui::Button::new("Select all").small()).clicked() {
+                        self.selected = self.files.iter().cloned().collect();
+                    }
+                    if ui.add_enabled(n > 0, egui::Button::new("Select none").small()).clicked() {
+                        self.selected.clear();
+                    }
+                    let text = egui::RichText::new(format!("Move {n} to rejects…")).color(DANGER);
+                    if ui.add_enabled(n > 0, egui::Button::new(text).small()).clicked() {
+                        *recycle = true;
+                    }
+                });
+            });
+        if refresh {
+            self.refresh_files(ctx);
+        }
+    }
+
     fn thumb_grid(
         &mut self,
         ui: &mut egui::Ui,
@@ -808,17 +976,23 @@ impl App {
     ) {
         use egui::{pos2, vec2, Align2, FontId, Rect, Sense, Stroke};
 
-        let cell_target = self.thumb_size;
-        let cell_h = (cell_target * 0.85).round();
+        // cards hug the image, so their shape follows the folder's image orientation
+        let aspect = self.thumb_aspect.unwrap_or(9.0 / 16.0).clamp(0.4, 2.5);
+        let img = if aspect < 1.0 {
+            vec2(self.thumb_size * aspect, self.thumb_size)
+        } else {
+            vec2(self.thumb_size, self.thumb_size / aspect)
+        }
+        .round();
+        let card = img + vec2(2.0 * CARD_PAD, CARD_PAD + CARD_CAPTION);
+        let (cell_w, cell_h) = (card.x + CARD_GAP, card.y + CARD_GAP);
         let rect = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(20));
         let avail_w = rect.width() - 14.0; // leave room for the scrollbar
-        let cols = ((avail_w / cell_target).floor() as usize).max(1);
+        let cols = (((avail_w - GRID_MARGIN + CARD_GAP) / cell_w).floor() as usize).max(1);
         self.cols = cols;
         self.thumb_page_rows = ((rect.height() / cell_h).floor() as usize).max(1);
         let n = self.files.len();
         let rows = (n + cols - 1) / cols;
-        let cell_w = (avail_w / cols as f32).floor();
 
         let mut sa = egui::ScrollArea::vertical().auto_shrink([false; 2]);
         if self.scroll_thumb {
@@ -848,30 +1022,36 @@ impl App {
                         break;
                     }
                     let path = &self.files[i];
-                    let cell = Rect::from_min_size(row_rect.min + vec2(col as f32 * cell_w, 0.0), vec2(cell_w, cell_h))
-                        .shrink(3.0);
+                    let cell = Rect::from_min_size(row_rect.min + vec2(GRID_MARGIN + col as f32 * cell_w, 0.0), card);
                     let resp = ui.interact(cell, ui.id().with(("thumb", i)), Sense::click());
-                    let cb = Rect::from_min_size(cell.min + vec2(6.0, 6.0), vec2(20.0, 20.0));
+                    let cb = Rect::from_min_size(cell.min + vec2(10.0, 12.0), vec2(18.0, 18.0));
                     let cresp = ui.interact(cb, ui.id().with(("chk", i)), Sense::click());
 
                     let hl = self.highlight.contains(&i) || (self.highlight.is_empty() && self.sel == Some(i));
                     let checked = self.selected.contains(path);
-                    let vis = ui.visuals();
                     let painter = ui.painter_at(cell);
                     let bg = if hl {
-                        vis.selection.bg_fill
+                        Color32::from_gray(64)
                     } else if resp.hovered() {
-                        Color32::from_gray(58)
+                        Color32::from_gray(48)
                     } else {
                         Color32::from_gray(34)
                     };
                     painter.rect_filled(cell, 4.0, bg);
-                    if self.sel == Some(i) {
-                        painter.rect_stroke(cell, 4.0, Stroke::new(2.0_f32, vis.selection.stroke.color));
+                    // blue border = checked, gray border = the current image
+                    let border = if checked {
+                        Some(ACCENT)
+                    } else if self.sel == Some(i) {
+                        Some(Color32::from_gray(150))
+                    } else {
+                        None
+                    };
+                    if let Some(color) = border {
+                        painter.rect_stroke(cell.shrink(0.75), 4.0, Stroke::new(1.5_f32, color));
                     }
 
                     // thumbnail
-                    let area = Rect::from_min_max(cell.min + vec2(4.0, 4.0), cell.max - vec2(4.0, 22.0));
+                    let area = Rect::from_min_size(cell.min + vec2(CARD_PAD, CARD_PAD), img);
                     if let Some(t) = self.thumbs.get(path) {
                         let sz = t.size_vec2();
                         let sc = (area.width() / sz.x).min(area.height() / sz.y);
@@ -887,32 +1067,38 @@ impl App {
                     }
 
                     // check box
-                    painter.rect_filled(
-                        cb,
-                        3.0,
-                        if checked { Color32::from_rgb(46, 160, 67) } else { Color32::from_black_alpha(150) },
-                    );
-                    painter.rect_stroke(cb, 3.0, Stroke::new(1.5_f32, Color32::WHITE));
+                    painter.rect_filled(cb, 3.0, Color32::from_black_alpha(150));
+                    painter.rect_stroke(cb, 3.0, Stroke::new(1.5_f32, Color32::from_gray(220)));
                     if checked {
                         painter.add(egui::Shape::line(
-                            vec![cb.min + vec2(4.0, 10.0), cb.min + vec2(8.0, 15.0), cb.min + vec2(16.0, 5.0)],
+                            vec![cb.min + vec2(4.0, 9.5), cb.min + vec2(7.5, 13.5), cb.min + vec2(14.0, 4.5)],
                             Stroke::new(2.0_f32, Color32::WHITE),
                         ));
                     }
 
-                    // file name (single line, ellipsised)
+                    // caption: capture time (or file name), then file size (or a problem), each on one line
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let color = vis.text_color();
-                    let mut job = egui::text::LayoutJob::simple(
-                        name.clone(),
-                        FontId::proportional(12.0),
-                        color,
-                        cell.width() - 8.0,
-                    );
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
-                    let galley = ui.fonts(|f| f.layout_job(job));
-                    painter.galley(pos2(cell.min.x + 4.0, cell.max.y - 19.0), galley, color);
+                    let caption = |text: String, size: f32, color: Color32, y: f32| {
+                        let mut job =
+                            egui::text::LayoutJob::simple(text, FontId::proportional(size), color, img.x);
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        painter.galley(pos2(area.min.x, area.max.y + y), galley, color);
+                    };
+                    caption(capture_label(&name).unwrap_or_else(|| name.clone()), 13.0, PANEL_TEXT, 3.0);
+                    if self.thumb_failed.contains(path) {
+                        caption("Cannot read".to_string(), 11.5, DANGER, 20.0);
+                    } else {
+                        let size = *self
+                            .file_sizes
+                            .entry(path.clone())
+                            .or_insert_with(|| std::fs::metadata(path).ok().map(|m| m.len()));
+                        if let Some(bytes) = size {
+                            let text = format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+                            caption(text, 11.5, Color32::from_gray(140), 20.0);
+                        }
+                    }
 
                     if cresp.clicked() {
                         *toggled = Some(i);
@@ -958,6 +1144,7 @@ impl App {
         self.selected.retain(|p| present.contains(p));
         self.thumbs.retain(|p, _| present.contains(p));
         self.thumb_failed.retain(|p| present.contains(p));
+        self.file_sizes.clear();
         self.thumbs_started = false; // lets the worker pick up any new files
         self.highlight = hl
             .iter()
@@ -1265,6 +1452,10 @@ impl eframe::App for App {
             }
             match img {
                 Some(ci) => {
+                    if self.thumb_aspect.is_none() && ci.size[1] > 0 {
+                        self.thumb_aspect = Some(ci.size[0] as f32 / ci.size[1] as f32);
+                        self.scroll_thumb = true; // card size changes: keep the selection in view
+                    }
                     let t = ctx.load_texture("thumb", ci, egui::TextureOptions::LINEAR);
                     self.thumbs.insert(p, t);
                 }
@@ -1306,8 +1497,12 @@ impl eframe::App for App {
             self.thumb_mode = true;
             self.scroll_thumb = true;
         }
-        if enter && self.thumb_mode {
+        if enter && self.thumb_mode && self.sel.is_some() {
             self.thumb_mode = false;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !self.thumb_mode {
+            self.thumb_mode = true;
+            self.scroll_thumb = true;
         }
         let shift = ctx.input(|i| i.modifiers.shift);
         let (pgup, pgdn, home, end, ctrl) = ctx.input(|i| {
@@ -1320,14 +1515,14 @@ impl eframe::App for App {
             )
         });
         if let Some(s) = self.sel {
-            // in the thumbnail grid Up/Down move by a row, Left/Right by one image
+            // Left/Right move by one image; Up/Down too, or by a row in the thumbnail grid
             let vs = if self.thumb_mode { self.cols.max(1) } else { 1 };
             let last = self.files.len() - 1;
-            // PageUp/PageDown: one screenful (rows x columns in the grid, rows in the list)
+            // PageUp/PageDown: one screenful in the grid, 10 images in the full view
             let page = if self.thumb_mode {
                 self.thumb_page_rows * self.cols.max(1)
             } else {
-                self.list_page_rows
+                10
             }
                 .max(1);
             let target = if ctrl && home {
@@ -1342,31 +1537,47 @@ impl eframe::App for App {
                 Some(s + vs)
             } else if up && s >= vs {
                 Some(s - vs)
-            } else if self.thumb_mode && right && s + 1 < self.files.len() {
+            } else if right && s + 1 < self.files.len() {
                 Some(s + 1)
-            } else if self.thumb_mode && left && s > 0 {
+            } else if left && s > 0 {
                 Some(s - 1)
             } else {
                 None
             };
             if let Some(t) = target.filter(|&t| t != s) {
-                if shift {
+                if shift && self.thumb_mode {
                     self.extend_to(t, ctx);
                 } else {
                     self.select_only(t, ctx);
                 }
-                self.scroll_to_sel = true;
-                self.scroll_thumb = true;
             }
             if space {
-                self.toggle_highlighted();
+                if self.thumb_mode {
+                    self.toggle_highlighted();
+                } else if let Some(i) = self.sel {
+                    self.toggle(i); // only the image on screen
+                }
+            }
+            if !self.thumb_mode {
+                // ignore key repeat, so holding a key down can't mark a whole run of images
+                let pressed = |k: Key| {
+                    ctx.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                                if *key == k && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                        })
+                    })
+                };
+                if pressed(Key::R) {
+                    self.mark_and_advance(true, ctx);
+                } else if pressed(Key::K) {
+                    self.mark_and_advance(false, ctx);
+                }
             }
         }
 
         let mut open = false;
         let mut recycle = del && !self.selected.is_empty();
-        let mut toggle_cur = false;
-        let mut set_view: Option<bool> = None; // Some(true) = thumbnails, Some(false) = full image
         let mut open_full = false;
 
         // full window width, so it must be added before the side panels
@@ -1380,34 +1591,12 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
-                // ── about (bottom of the left panel, below the Files list) ──
+                // ── about (bottom of the left panel, below the folder tree) ──
                 egui::TopBottomPanel::bottom("about").resizable(false).show_inside(ui, |ui| {
                     panel_header(ui, "About Fitsy", |_| {});
                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                     ui.label("Author: Kevin Umbach");
                     ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
-                    ui.add_space(2.0);
-                });
-
-                // ── reject handling ──
-                egui::TopBottomPanel::bottom("reject").resizable(false).show_inside(ui, |ui| {
-                    panel_header(ui, "Reject Handling", |_| {});
-                    ui.horizontal(|ui| {
-                        let n = self.selected.len();
-                        if ui.add_enabled(n > 0, egui::Button::new("Clear All Selections")).clicked() {
-                            self.selected.clear();
-                        }
-                    });
-                    // the reject button gets its own line
-                    ui.horizontal(|ui| {
-                        let n = self.selected.len();
-                        if ui
-                            .add_enabled(n > 0, egui::Button::new(format!("Move {n} to rejects…")))
-                            .clicked()
-                        {
-                            recycle = true;
-                        }
-                    });
                     ui.add_space(2.0);
                 });
 
@@ -1455,39 +1644,36 @@ impl eframe::App for App {
                 // ── folder tree (drives → folders) ──
                 let mut picked: Option<PathBuf> = None;
                 let mut fav_req: Option<(PathBuf, bool)> = None;
-                egui::TopBottomPanel::top("tree")
-                    .resizable(true)
-                    .default_height(240.0)
-                    .min_height(60.0)
-                    .show_inside(ui, |ui| {
-                        panel_header(ui, "Folders", |ui| {
-                            if refresh_icon(ui, true).clicked() {
-                                self.refresh_drives();
-                            }
-                            // right-justified: pick any other directory (same as File > Open folder…)
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(egui::Button::new("Other…").small())
-                                    .on_hover_text("Open another directory…")
-                                    .clicked()
-                                {
-                                    open = true;
-                                }
-                            });
-                        });
-                        let orig = blue_scrollbar(ui);
-                        egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
-                            restore_widget_bg(ui, &orig);
-                            for d in self.drives.clone() {
-                                let label = {
-                                    let t = d.to_string_lossy();
-                                    let t = t.trim_end_matches(['\\', '/']);
-                                    if t.is_empty() { "/".to_string() } else { t.to_string() }
-                                };
-                                self.tree_node(ui, &d, &label, &mut picked, &mut fav_req);
+                // same margins as the panels above and below, so the headers line up
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| {
+                    panel_header(ui, "Folders", |ui| {
+                        if refresh_icon(ui, true).clicked() {
+                            self.refresh_drives();
+                        }
+                        // right-justified: pick any other directory (same as File > Open folder…)
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new("Other…").small())
+                                .on_hover_text("Open another directory…")
+                                .clicked()
+                            {
+                                open = true;
                             }
                         });
                     });
+                    let orig = blue_scrollbar(ui);
+                    egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
+                        restore_widget_bg(ui, &orig);
+                        for d in self.drives.clone() {
+                            let label = {
+                                let t = d.to_string_lossy();
+                                let t = t.trim_end_matches(['\\', '/']);
+                                if t.is_empty() { "/".to_string() } else { t.to_string() }
+                            };
+                            self.tree_node(ui, &d, &label, &mut picked, &mut fav_req);
+                        }
+                    });
+                });
                 self.reveal = None;
                 self.open_node = None;
                 if let Some(d) = self.recycle_folder_req.take() {
@@ -1505,104 +1691,6 @@ impl eframe::App for App {
                     self.set_dir(d, ctx);
                     self.reveal = None; // don't scroll the tree when the click came from it
                 }
-
-                // ── file list ──
-                let mut refresh_files = false;
-                let files_title = format!("Files ({})", self.files.len());
-                panel_header(ui, &files_title, |ui| {
-                    if refresh_icon(ui, self.dir.is_some()).clicked() {
-                        refresh_files = true;
-                    }
-                    // compact copies of the Reject Handling select buttons
-                    let cur_sel = self.sel.map(|i| self.selected.contains(&self.files[i])).unwrap_or(false);
-                    let sel_label = if cur_sel { "Unselect" } else { "Select" };
-                    if ui
-                        .add_enabled(self.sel.is_some(), egui::Button::new(sel_label).small())
-                        .on_hover_text("Check / uncheck the highlighted image(s) (Space)")
-                        .clicked()
-                    {
-                        toggle_cur = true;
-                    }
-                    // full image <-> thumbnails toggle, right-justified (keys: 1 = full, 2 = thumbnails)
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // the label shows the CURRENT view; clicking switches to the other one
-                        let (label, tip) = if self.thumb_mode {
-                            ("Thumbnails", "Thumbnail view. Click to switch to the full image view (1)")
-                        } else {
-                            ("Full image", "Full image view. Click to switch to the thumbnail view (2)")
-                        };
-                        if ui.add(egui::Button::new(label).small()).on_hover_text(tip).clicked() {
-                            set_view = Some(!self.thumb_mode);
-                        }
-                    });
-                });
-                if refresh_files {
-                    self.refresh_files(ctx);
-                }
-                let row_h = ui.spacing().interact_size.y;
-                let orig = blue_scrollbar(ui);
-                let mut list_rows = 0usize;
-                let in_rejects = self.dir.as_deref().map(is_rejects_dir).unwrap_or(false);
-                let mut restore_req: Option<Vec<PathBuf>> = None;
-                let mut sa = egui::ScrollArea::vertical().auto_shrink([false; 2]);
-                if self.scroll_to_sel {
-                    if let Some(sel) = self.sel {
-                        let stride = row_h + ui.spacing().item_spacing.y;
-                        let (top, view_h) = (sel as f32 * stride, ui.available_height());
-                        let bottom = top + stride;
-                        if top < self.list_off {
-                            sa = sa.vertical_scroll_offset(top);
-                        } else if bottom > self.list_off + view_h {
-                            sa = sa.vertical_scroll_offset(bottom - view_h);
-                        }
-                    }
-                }
-                let out = sa.show_rows(
-                    ui,
-                    row_h,
-                    self.files.len(),
-                    |ui, range| {
-                        restore_widget_bg(ui, &orig);
-                        list_rows = range.len();
-                        for i in range {
-                            let name = self.files[i]
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            ui.horizontal(|ui| {
-                                let mut chk = self.selected.contains(&self.files[i]);
-                                if ui.checkbox(&mut chk, "").changed() {
-                                    toggled = Some(i);
-                                }
-                                let hl = self.highlight.contains(&i) || (self.highlight.is_empty() && self.sel == Some(i));
-                                let r = ui.selectable_label(hl, name);
-                                if r.clicked() {
-                                    clicked = Some((i, ui.input(|inp| inp.modifiers)));
-                                }
-                                if in_rejects {
-                                    r.context_menu(|ui| {
-                                        let targets = menu_targets(&self.files, &self.highlight, i);
-                                        let label = if targets.len() > 1 {
-                                            format!("Move {} files to parent folder", targets.len())
-                                        } else {
-                                            "Move to parent folder".to_string()
-                                        };
-                                        if ui.button(label).clicked() {
-                                            restore_req = Some(targets);
-                                            ui.close_menu();
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    },
-                );
-                self.list_off = out.state.offset.y;
-                if restore_req.is_some() {
-                    self.restore_req = restore_req;
-                }
-                self.scroll_to_sel = false;
-                self.list_page_rows = list_rows.max(1);
             });
 
         egui::SidePanel::right("props")
@@ -1611,13 +1699,13 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
-                // ── zoom preview ──
+                // ── zoom inspector ──
                 egui::TopBottomPanel::top("zoom")
                     .resizable(true)
                     .default_height(300.0)
                     .min_height(120.0)
                     .show_inside(ui, |ui| {
-                        panel_header(ui, "Zoom Preview", |_| {});
+                        panel_header(ui, "Zoom Inspector", |_| {});
                         ui.horizontal(|ui| {
                             for v in ZOOM_LEVELS {
                                 if ui.selectable_label(self.preview_zoom == v, format!("{v}%")).clicked() {
@@ -1692,7 +1780,7 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.label("Thumbnail size");
                         ui.spacing_mut().slider_width = 220.0;
-                        ui.add(egui::Slider::new(&mut self.thumb_size, 200.0..=600.0).show_value(false));
+                        ui.add(egui::Slider::new(&mut self.thumb_size, 150.0..=THUMB as f32).show_value(false));
                         // thumbnail loading progress: hidden once everything is loaded
                         if total > 0 && done < total {
                             ui.add_space(16.0);
@@ -1716,12 +1804,17 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             if self.thumb_mode {
+                style_dark_panel(ui);
+                ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_gray(20));
+                self.thumb_toolbar(ui, ctx, &mut recycle);
                 self.thumb_grid(ui, &mut clicked, &mut toggled, &mut open_full);
                 return;
             }
+            style_dark_panel(ui);
+            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_gray(20));
+            self.full_toolbar(ui, ctx);
             let rect = ui.available_rect_before_wrap();
             let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(20));
             if let Some(tex) = &self.tex {
                 let sz = tex.size_vec2();
                 let fit = (rect.width() / sz.x).min(rect.height() / sz.y);
@@ -1752,7 +1845,7 @@ impl eframe::App for App {
                 let scale = fit * self.zoom;
                 self.scale_pct = scale * 100.0;
                 let img = egui::Rect::from_center_size(rect.center() + self.offset, sz * scale);
-                // the zoom preview follows the mouse pointer over the image
+                // the zoom inspector follows the mouse pointer over the image
                 if resp.hovered() {
                     if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
                         if img.contains(p) {
@@ -1771,21 +1864,17 @@ impl eframe::App for App {
                 );
             }
 
-            // "Reset view" lives on the image itself (top-left corner)
-            let btn = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 8.0), egui::vec2(86.0, 24.0));
-            if ui.put(btn, egui::Button::new("Reset view")).clicked() {
+            // view buttons live on the image itself (top-left corner)
+            let min = rect.min + egui::vec2(8.0, 8.0);
+            if view_icon(ui, min, false, "Fit to window (double-click the image)").clicked() {
                 self.reset_view();
             }
-            if self.tex.is_some() {
-                let pct = egui::Rect::from_min_size(btn.min + egui::vec2(0.0, 28.0), egui::vec2(btn.width(), 20.0));
-                ui.painter().rect_filled(pct, 3.0, Color32::from_black_alpha(150));
-                ui.painter().text(
-                    pct.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{:.0}%", self.scale_pct),
-                    egui::FontId::proportional(13.0),
-                    Color32::WHITE,
-                );
+            let fill = view_icon(ui, min + egui::vec2(0.0, VIEW_ICON + 8.0), true, "Zoom to fill the view");
+            if let Some(tex) = self.tex.as_ref().filter(|_| fill.clicked()) {
+                // zoom is relative to "fit", so filling is the ratio of the larger to the smaller scale
+                let scale = rect.size() / tex.size_vec2();
+                self.zoom = scale.max_elem() / scale.min_elem();
+                self.offset = egui::Vec2::ZERO;
             }
         });
 
@@ -1815,19 +1904,8 @@ impl eframe::App for App {
         if let Some(i) = toggled {
             self.toggle(i);
         }
-        if toggle_cur {
-            self.toggle_highlighted();
-        }
         if open_full {
             self.thumb_mode = false;
-        }
-        if let Some(thumbs) = set_view {
-            if thumbs != self.thumb_mode {
-                self.thumb_mode = thumbs;
-                if thumbs {
-                    self.scroll_thumb = true;
-                }
-            }
         }
         if recycle {
             self.recycle_selected(ctx);
@@ -1836,6 +1914,75 @@ impl eframe::App for App {
             self.restore_files(paths, ctx);
         }
 
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    #[test]
+    fn reject_and_keep_mark_then_advance() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        app.files = vec![PathBuf::from("a.fit"), PathBuf::from("b.fit")];
+        let (a, b) = (app.files[0].clone(), app.files[1].clone());
+
+        app.mark_and_advance(true, &ctx); // nothing open: no effect
+        assert!(app.selected.is_empty());
+
+        app.select_only(0, &ctx);
+        app.mark_and_advance(true, &ctx);
+        assert!(app.selected.contains(&a));
+        assert_eq!(app.sel, Some(1));
+        // the last image is marked but stays open; rejecting twice leaves it rejected
+        app.mark_and_advance(true, &ctx);
+        app.mark_and_advance(true, &ctx);
+        assert!(app.selected.contains(&b));
+        assert_eq!(app.sel, Some(1));
+
+        app.select_only(0, &ctx);
+        app.mark_and_advance(false, &ctx);
+        assert!(!app.selected.contains(&a));
+        assert_eq!(app.sel, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod thumb_grid_tests {
+    use super::*;
+
+    #[test]
+    fn double_click_opens_full_view() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        app.files = vec![PathBuf::from("a.fit"), PathBuf::from("b.fit")];
+        let pos = egui::pos2(60.0, 120.0); // image area of the first card
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let (mut clicked, mut toggled, mut open_full) = (None, None, false);
+        let steps = [egui::Event::PointerMoved(pos), press(true), press(false), press(true), press(false)];
+        for (i, event) in steps.into_iter().enumerate() {
+            assert!(!open_full, "opened before the second click");
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(i as f64 * 0.05),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    app.thumb_grid(ui, &mut clicked, &mut toggled, &mut open_full);
+                });
+            });
+        }
+        assert!(open_full);
+        assert_eq!(clicked.map(|c| c.0), Some(0));
+        assert_eq!(toggled, None);
     }
 }
 
@@ -1870,13 +2017,15 @@ fn main() -> eframe::Result<()> {
         "Fitsy - FIT Viewer for Astrophotographers",
         opts,
         Box::new(|cc| {
+            // eframe restores all egui state; start with every scroll bar at its default position
+            cc.egui_ctx.data_mut(|d| d.remove_by_type::<egui::scroll_area::State>());
             // reopen the folder from last time (if it still exists)
             let initial = cc
                 .storage
                 .and_then(|s| s.get_string("last_dir"))
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir());
-            // zoom preview level from last time (default 400%)
+            // zoom inspector level from last time (default 400%)
             let zoom = cc
                 .storage
                 .and_then(|s| s.get_string("preview_zoom"))
