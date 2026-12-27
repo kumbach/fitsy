@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Key};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 
 // ───────────────────────── FITS parsing ─────────────────────────
 
@@ -120,7 +120,14 @@ impl Stretch {
 }
 
 /// 2x2 binning debayer: fast, half resolution, no interpolation artifacts.
-fn debayer(p: &[f32], w: usize, pat: &[u8], ow: usize, oh: usize, step: usize) -> Vec<Vec<f32>> {
+fn debayer(
+    p: impl Fn(usize) -> f32 + Sync,
+    w: usize,
+    pat: &[u8],
+    ow: usize,
+    oh: usize,
+    step: usize,
+) -> Vec<Vec<f32>> {
     let ch: Vec<usize> = pat
         .iter()
         .map(|&c| match c.to_ascii_uppercase() {
@@ -139,7 +146,7 @@ fn debayer(p: &[f32], w: usize, pat: &[u8], ow: usize, oh: usize, step: usize) -
                     for dy in 0..2 {
                         for dx in 0..2 {
                             if ch[dy * 2 + dx] == k {
-                                acc += p[(2 * y + dy) * w + 2 * x + dx];
+                                acc += p((2 * y + dy) * w + 2 * x + dx);
                                 n += 1.0;
                             }
                         }
@@ -178,34 +185,27 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
     if cancel() {
         return Err("cancelled".into());
     }
-    let data: Vec<f32> = match bitpix {
-        8 => raw.par_iter().map(|&v| v as f32 * bs + bz).collect(),
-        16 => raw
-            .par_chunks_exact(2)
-            .map(|c| i16::from_be_bytes([c[0], c[1]]) as f32 * bs + bz)
-            .collect(),
-        32 => raw
-            .par_chunks_exact(4)
-            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 * bs + bz)
-            .collect(),
-        -32 => raw
-            .par_chunks_exact(4)
-            .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]) * bs + bz)
-            .collect(),
-        -64 => raw
-            .par_chunks_exact(8)
-            .map(|c| {
-                f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32 * bs + bz
-            })
-            .collect(),
-        _ => return Err(format!("unsupported BITPIX {bitpix}")),
+    if !matches!(bitpix, 8 | 16 | 32 | -32 | -64) {
+        return Err(format!("unsupported BITPIX {bitpix}"));
+    }
+    // decoded on demand: a thumbnail only needs a small fraction of the pixels
+    let value = |i: usize| -> f32 {
+        let c = &raw[i * bps..(i + 1) * bps];
+        let v = match bitpix {
+            8 => c[0] as f32,
+            16 => i16::from_be_bytes([c[0], c[1]]) as f32,
+            32 => i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32,
+            -32 => f32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+            _ => f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32,
+        };
+        v * bs + bz
     };
 
     let scale = match bitpix {
         8 => 255.0,
         16 => 65535.0,
         _ => {
-            let m = data.par_iter().cloned().reduce(|| f32::MIN, f32::max);
+            let m = (0..n).into_par_iter().map(value).reduce(|| f32::MIN, f32::max);
             if m <= 1.0 { 1.0 } else { m }
         }
     };
@@ -218,17 +218,17 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
     let step = if target == 0 { 1 } else { (bw.max(bh) / target).max(1) };
     let (pw, ph) = (bw / step, bh / step);
     let sample = |k: usize| -> Vec<f32> {
-        let plane = &data[k * w * h..(k + 1) * w * h];
+        let plane = k * w * h;
         (0..pw * ph)
             .into_par_iter()
-            .map(|i| plane[(i / pw * step) * w + (i % pw) * step])
+            .map(|i| value(plane + (i / pw * step) * w + (i % pw) * step))
             .collect()
     };
     let (planes, mode): (Vec<Vec<f32>>, String) = if c >= 3 {
         ((0..3).map(sample).collect(), "RGB".to_string())
     } else if let Some(pat) = &bayer {
         (
-            debayer(&data[..w * h], w, pat.as_bytes(), pw, ph, step),
+            debayer(value, w, pat.as_bytes(), pw, ph, step),
             format!("Bayer {pat} (2x2 binned)"),
         )
     } else {
@@ -263,9 +263,9 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
 
 // ───────────────────────── UI ─────────────────────────
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 // ───────────── folder tree helpers ─────────────
 
@@ -635,7 +635,57 @@ mod capture_label_tests {
 }
 
 type Msg = (u64, Result<Loaded, String>);
-type ThumbMsg = (u64, PathBuf, Option<egui::ColorImage>);
+
+/// Thumbnails sent to the GPU per frame. Each is up to ~1.4 MB, so more would make scrolling stutter.
+const MAX_UPLOADS_PER_FRAME: usize = 4;
+
+/// Thumbnail result from the worker; `size` / `image` are None if the file could not be read / decoded.
+struct ThumbMsg {
+    gen: u64,
+    path: PathBuf,
+    size: Option<u64>,
+    image: Option<egui::ColorImage>,
+}
+
+/// Decoded thumbnails waiting for upload. Kept short, so that after scrolling the newly
+/// visible ones don't queue up behind many others.
+const THUMB_BACKLOG: usize = 8;
+
+/// Thumbnail files read at the same time. More would hold up every other use of the disk
+/// (folder listings, the full image) and be slower on hard drives.
+const THUMB_READERS: usize = 2;
+
+/// Next thumbnail to load: from the first visible one downwards, then the ones above.
+fn next_thumb(pending: &mut BTreeMap<usize, PathBuf>, first_visible: usize) -> Option<PathBuf> {
+    let i = *pending.range(first_visible..).next().or_else(|| pending.iter().next())?.0;
+    pending.remove(&i)
+}
+
+#[cfg(test)]
+mod next_thumb_tests {
+    use super::*;
+
+    #[test]
+    fn starts_at_first_visible_then_wraps() {
+        let mut pending: BTreeMap<usize, PathBuf> = (0..5).map(|i| (i, PathBuf::from(i.to_string()))).collect();
+        let mut next = |first| next_thumb(&mut pending, first).map(|p| p.display().to_string());
+        assert_eq!(next(3).as_deref(), Some("3"));
+        assert_eq!(next(1).as_deref(), Some("1")); // scrolled back up
+        assert_eq!(next(3).as_deref(), Some("4"));
+        assert_eq!(next(3).as_deref(), Some("0"));
+        assert_eq!(next(3).as_deref(), Some("2"));
+        assert_eq!(next(3), None);
+    }
+}
+
+/// Let the UI thread go first when every core is busy decoding thumbnails.
+fn lower_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 struct App {
     pending_dir: Option<PathBuf>,
@@ -657,7 +707,12 @@ struct App {
     favorites: Vec<PathBuf>,
     restore_req: Option<Vec<PathBuf>>, // files to move from a rejects folder back to its parent
     recycle_folder_req: Option<PathBuf>, // folder chosen via tree context menu "Move to Recycle Bin"
-    children: HashMap<PathBuf, Vec<PathBuf>>, // cached sub-folders of expanded tree nodes
+    children: HashMap<PathBuf, Option<Vec<PathBuf>>>, // sub-folders of expanded tree nodes (None = being listed)
+    children_tx: Sender<(PathBuf, Vec<PathBuf>)>,
+    children_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    scan_gen: u64, // identifies the latest folder scan
+    scan_tx: Sender<(u64, Vec<PathBuf>)>,
+    scan_rx: Receiver<(u64, Vec<PathBuf>)>,
     reveal: Option<PathBuf>,                  // expand tree down to this folder (and scroll to it)
     open_node: Option<String>,                // force this tree node open (normalised path)
     preview_zoom: u32,          // zoom-in percent for the Zoom Inspector panel
@@ -665,7 +720,7 @@ struct App {
     thumb_mode: bool,
     thumb_size: f32, // longer side of a thumbnail image in points (slider)
     thumb_aspect: Option<f32>, // width / height of the folder's images (from the first one decoded)
-    file_sizes: HashMap<PathBuf, Option<u64>>, // bytes, looked up as thumbnails become visible
+    file_sizes: HashMap<PathBuf, u64>, // bytes, reported by the thumbnail worker
     cols: usize,
     thumb_page_rows: usize, // visible thumbnail rows (for PageUp/PageDown)
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
@@ -675,7 +730,8 @@ struct App {
     thumb_worker: Option<std::thread::JoinHandle<()>>,
     scroll_thumb: bool,
     thumb_off: f32,
-    thumb_tx: Sender<ThumbMsg>,
+    thumb_first: Arc<AtomicUsize>, // first visible thumbnail, where the worker continues
+    thumb_tx: SyncSender<ThumbMsg>,
     thumb_rx: Receiver<ThumbMsg>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -684,7 +740,9 @@ struct App {
 impl App {
     fn new(initial: Option<PathBuf>, preview_zoom: u32) -> Self {
         let (tx, rx) = channel();
-        let (thumb_tx, thumb_rx) = channel();
+        let (thumb_tx, thumb_rx) = sync_channel(THUMB_BACKLOG);
+        let (children_tx, children_rx) = channel();
+        let (scan_tx, scan_rx) = channel();
         App {
             pending_dir: initial,
             dir: None,
@@ -706,6 +764,11 @@ impl App {
             restore_req: None,
             recycle_folder_req: None,
             children: HashMap::new(),
+            children_tx,
+            children_rx,
+            scan_gen: 0,
+            scan_tx,
+            scan_rx,
             reveal: None,
             open_node: None,
             preview_zoom,
@@ -723,6 +786,7 @@ impl App {
             thumb_worker: None,
             scroll_thumb: false,
             thumb_off: 0.0,
+            thumb_first: Arc::new(AtomicUsize::new(0)),
             thumb_tx,
             thumb_rx,
             tx,
@@ -736,11 +800,19 @@ impl App {
     }
 
     fn set_dir(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        let files = scan_dir(&dir);
+        // list the files in the background: a busy or sleeping disk must not freeze the window
+        self.scan_gen += 1;
+        let (gen, path, tx, ctx) = (self.scan_gen, dir.clone(), self.scan_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((gen, scan_dir(&path)));
+            ctx.request_repaint();
+        });
+        self.generation += 1; // ignore an image of the previous folder that is still loading
+        self.loading = true;
         self.reveal = Some(dir.clone());
         self.dir = Some(dir);
         self.thumb_mode = true; // a newly opened folder starts with its thumbnails
-        self.files = files;
+        self.files.clear();
         self.sel = None;
         self.selected.clear();
         self.highlight.clear();
@@ -755,9 +827,33 @@ impl App {
         self.cards.clear();
         self.reset_view();
         self.status.clear();
-        if !self.files.is_empty() {
-            self.select_only(0, ctx);
+    }
+
+    /// List sub-folders in the background; the results arrive through `children_rx`.
+    fn list_children(&self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let (tx, ctx) = (self.children_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for p in paths {
+                let kids = list_subdirs(&p);
+                let _ = tx.send((p, kids));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Can the tree still get to `target`? False if a folder on the way isn't listed (e.g. hidden).
+    fn can_reveal(&self, target: &Path) -> bool {
+        let chain: Vec<String> = target.ancestors().map(norm).collect(); // target first, root last
+        if !chain.last().is_some_and(|root| self.drives.iter().any(|d| norm(d) == *root)) {
+            return false;
         }
+        !self.children.iter().any(|(parent, kids)| {
+            let (Some(kids), np) = (kids, norm(parent)) else { return false };
+            match chain.iter().position(|c| *c == np) {
+                Some(i) if i > 0 => !kids.iter().any(|k| norm(k) == chain[i - 1]),
+                _ => false,
+            }
+        })
     }
 
     fn select(&mut self, i: usize, ctx: &egui::Context) {
@@ -834,12 +930,14 @@ impl App {
         self.thumbs_started = true;
         let gen = self.thumb_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let cur = self.thumb_gen.clone();
-        let files: Vec<PathBuf> = self
+        let pending: BTreeMap<usize, PathBuf> = self
             .files
             .iter()
-            .filter(|p| !self.thumbs.contains_key(*p))
-            .cloned()
+            .enumerate()
+            .filter(|(_, p)| !self.thumbs.contains_key(*p))
+            .map(|(i, p)| (i, p.clone()))
             .collect();
+        let first = self.thumb_first.clone();
         let tx = self.thumb_tx.clone();
         let ctx = ctx.clone();
         let prev = self.thumb_worker.take();
@@ -855,31 +953,36 @@ impl App {
                 .unwrap_or(4)
                 .saturating_sub(1)
                 .max(1);
-            let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() else {
+            let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .start_handler(|_| lower_thread_priority())
+                .build()
+            else {
                 return;
             };
-            pool.install(|| {
-                files.par_iter().for_each_with(tx, |tx, p| {
-                    let cancelled = || cur.load(Ordering::Relaxed) != gen;
-                    if cancelled() {
-                        return;
-                    }
-                    let Ok(bytes) = std::fs::read(p) else {
-                        let _ = tx.send((gen, p.clone(), None));
-                        return;
+            let pending = Mutex::new(pending);
+            let readers: [Mutex<()>; THUMB_READERS] = Default::default();
+            let cancelled = || cur.load(Ordering::Relaxed) != gen;
+            pool.broadcast(|worker| {
+                while !cancelled() {
+                    // choose the file only once it is this worker's turn to read, so the choice is up to date
+                    let reading = readers[worker.index() % THUMB_READERS].lock().unwrap();
+                    let next = next_thumb(&mut pending.lock().unwrap(), first.load(Ordering::Relaxed));
+                    let Some(path) = next.filter(|_| !cancelled()) else { return };
+                    let bytes = std::fs::read(&path).ok();
+                    drop(reading);
+
+                    let image = match bytes.as_deref().map(|b| process_with(b, THUMB, &cancelled)) {
+                        Some(Err(e)) if e == "cancelled" => return,
+                        Some(Ok(l)) => Some(l.image),
+                        _ => None,
                     };
-                    match process_with(&bytes, THUMB, &cancelled) {
-                        Ok(l) => {
-                            let _ = tx.send((gen, p.clone(), Some(l.image)));
-                            ctx.request_repaint();
-                        }
-                        Err(e) if e == "cancelled" => {}
-                        Err(_) => {
-                            let _ = tx.send((gen, p.clone(), None));
-                            ctx.request_repaint();
-                        }
+                    let size = bytes.map(|b| b.len() as u64);
+                    if tx.send(ThumbMsg { gen, path, size, image }).is_err() {
+                        return;
                     }
-                });
+                    ctx.request_repaint();
+                }
             });
         }));
     }
@@ -1014,6 +1117,7 @@ impl App {
         let orig = blue_scrollbar(ui);
         let out = sa.show_rows(ui, cell_h, rows, |ui, range| {
             restore_widget_bg(ui, &orig);
+            self.thumb_first.store(range.start * cols, Ordering::Relaxed);
             for r in range {
                 let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, cell_h), Sense::hover());
                 for col in 0..cols {
@@ -1090,11 +1194,7 @@ impl App {
                     if self.thumb_failed.contains(path) {
                         caption("Cannot read".to_string(), 11.5, DANGER, 20.0);
                     } else {
-                        let size = *self
-                            .file_sizes
-                            .entry(path.clone())
-                            .or_insert_with(|| std::fs::metadata(path).ok().map(|m| m.len()));
-                        if let Some(bytes) = size {
+                        if let Some(&bytes) = self.file_sizes.get(path) {
                             let text = format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
                             caption(text, 11.5, Color32::from_gray(140), 20.0);
                         }
@@ -1139,12 +1239,13 @@ impl App {
         let old_sel = self.sel.unwrap_or(0);
         let hl: Vec<PathBuf> = self.highlight.iter().filter_map(|&i| self.files.get(i).cloned()).collect();
 
+        self.scan_gen += 1; // supersedes a scan that is still running
         self.files = scan_dir(&dir);
         let present: HashSet<PathBuf> = self.files.iter().cloned().collect();
         self.selected.retain(|p| present.contains(p));
         self.thumbs.retain(|p, _| present.contains(p));
         self.thumb_failed.retain(|p| present.contains(p));
-        self.file_sizes.clear();
+        self.file_sizes.retain(|p, _| present.contains(p));
         self.thumbs_started = false; // lets the worker pick up any new files
         self.highlight = hl
             .iter()
@@ -1244,7 +1345,7 @@ impl App {
         // forget cached listings of the folder and of its parent
         self.children.retain(|k, _| !inside(k.as_path()));
         if let Some(parent) = dir.parent() {
-            self.children.remove(parent);
+            self.list_children(vec![parent.to_path_buf()], ctx);
         }
         let before = self.favorites.len();
         self.favorites.retain(|f| !inside(f.as_path()));
@@ -1259,9 +1360,10 @@ impl App {
         }
     }
 
-    fn refresh_drives(&mut self) {
+    fn refresh_drives(&mut self, ctx: &egui::Context) {
         self.drives = list_drives();
-        self.children.clear();
+        // the old listings stay visible until the new ones arrive
+        self.list_children(self.children.keys().cloned().collect(), ctx);
     }
 
     /// One (lazily expanded) folder in the tree.
@@ -1300,6 +1402,10 @@ impl App {
                 }
                 if scroll_here {
                     r.scroll_to_me(Some(egui::Align::Center));
+                    // done once it is in view (its parents may still be unfolding)
+                    if ui.clip_rect().y_range().contains(r.rect.center().y) {
+                        self.reveal = None;
+                    }
                 }
                 r.context_menu(|ui| {
                     if is_fav {
@@ -1322,11 +1428,14 @@ impl App {
                 });
             })
             .body(|ui| {
-                let kids = self
-                    .children
-                    .entry(path.to_path_buf())
-                    .or_insert_with(|| list_subdirs(path))
-                    .clone();
+                if !self.children.contains_key(path) {
+                    self.children.insert(path.to_path_buf(), None);
+                    self.list_children(vec![path.to_path_buf()], ui.ctx());
+                }
+                let Some(kids) = self.children[path].clone() else {
+                    ui.weak("Loading…");
+                    return;
+                };
                 for k in kids {
                     let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.tree_node(ui, &k, &name, picked, fav_req);
@@ -1370,6 +1479,7 @@ impl App {
         self.files.retain(|p| p.exists());
         self.selected.retain(|p| p.exists());
         self.thumbs.retain(|p, _| p.exists());
+        self.thumbs_started = false; // the worker's list no longer matches
 
         if let Err(e) = result {
             rfd::MessageDialog::new()
@@ -1418,6 +1528,24 @@ impl eframe::App for App {
             self.set_dir(d, ctx);
         }
 
+        // folder listings from the background
+        while let Ok((path, kids)) = self.children_rx.try_recv() {
+            if let Some(entry) = self.children.get_mut(&path) {
+                *entry = Some(kids);
+            }
+        }
+        while let Ok((gen, files)) = self.scan_rx.try_recv() {
+            if gen != self.scan_gen {
+                continue;
+            }
+            self.files = files;
+            if self.files.is_empty() {
+                self.loading = false;
+            } else {
+                self.select_only(0, ctx);
+            }
+        }
+
         // results from the loader thread (ignore stale ones)
         while let Ok((gen, res)) = self.rx.try_recv() {
             if gen != self.generation {
@@ -1446,11 +1574,14 @@ impl eframe::App for App {
 
         // thumbnails arriving from the worker (upload a limited batch per frame)
         let mut got = 0;
-        while let Ok((gen, p, img)) = self.thumb_rx.try_recv() {
+        while let Ok(ThumbMsg { gen, path: p, size, image }) = self.thumb_rx.try_recv() {
             if gen != self.thumb_gen.load(Ordering::SeqCst) {
                 continue;
             }
-            match img {
+            if let Some(size) = size {
+                self.file_sizes.insert(p.clone(), size);
+            }
+            match image {
                 Some(ci) => {
                     if self.thumb_aspect.is_none() && ci.size[1] > 0 {
                         self.thumb_aspect = Some(ci.size[0] as f32 / ci.size[1] as f32);
@@ -1464,7 +1595,7 @@ impl eframe::App for App {
                 }
             }
             got += 1;
-            if got >= 48 {
+            if got >= MAX_UPLOADS_PER_FRAME {
                 ctx.request_repaint();
                 break;
             }
@@ -1648,7 +1779,7 @@ impl eframe::App for App {
                 egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| {
                     panel_header(ui, "Folders", |ui| {
                         if refresh_icon(ui, true).clicked() {
-                            self.refresh_drives();
+                            self.refresh_drives(ctx);
                         }
                         // right-justified: pick any other directory (same as File > Open folder…)
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1674,7 +1805,9 @@ impl eframe::App for App {
                         }
                     });
                 });
-                self.reveal = None;
+                if self.reveal.as_deref().is_some_and(|t| !self.can_reveal(t)) {
+                    self.reveal = None;
+                }
                 self.open_node = None;
                 if let Some(d) = self.recycle_folder_req.take() {
                     self.recycle_folder(d, ctx);
