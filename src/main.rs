@@ -407,6 +407,27 @@ fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Show a folder in Windows File Explorer (or the platform's file manager).
+fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    std::fs::read_dir(dir)?; // Explorer would silently show another folder if this one is gone
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut cmd = std::process::Command::new(Path::new(&windows).join("explorer.exe"));
+        // always quoted: Explorer treats commas in an unquoted path as separators
+        cmd.raw_arg(format!("\"{}\"", dir.display()));
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        cmd.arg(dir);
+        cmd
+    };
+    cmd.spawn().map(|_| ())
+}
+
 /// Case-insensitive, separator-normalised path string for comparisons.
 fn norm(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
@@ -431,6 +452,137 @@ fn style_dark_panel(ui: &mut egui::Ui) {
     v.panel_fill = PANEL_BG;
     v.widgets.noninteractive.fg_stroke.color = PANEL_TEXT; // labels
     v.widgets.inactive.fg_stroke.color = PANEL_TEXT; // list rows, buttons
+}
+
+/// Colour theme, chosen in the title bar menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Theme {
+    #[default]
+    Scopsy, // the normal colours
+    Red,
+    Green,
+}
+
+impl Theme {
+    const ALL: [Theme; 3] = [Theme::Scopsy, Theme::Red, Theme::Green];
+
+    fn name(self) -> &'static str {
+        match self {
+            Theme::Scopsy => "Scopsy",
+            Theme::Red => "Red",
+            Theme::Green => "Green",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Theme> {
+        Theme::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// Colour that replaces white; None = leave the colours alone.
+    fn tint(self) -> Option<[f32; 3]> {
+        match self {
+            Theme::Scopsy => None,
+            Theme::Red => Some([1.0, 0.0, 0.0]),
+            Theme::Green => Some([0.0, 1.0, 0.0]),
+        }
+    }
+}
+
+/// OpenGL objects that recolour the finished frame. Works on the whole window at once,
+/// so images, menus and dialogs are included.
+struct TintFilter {
+    program: eframe::glow::Program,
+    vao: eframe::glow::VertexArray,
+    frame: eframe::glow::Texture,
+}
+
+impl TintFilter {
+    fn new(gl: &eframe::glow::Context) -> Result<Self, String> {
+        use eframe::glow::{self, HasContext as _};
+        let version = eframe::egui_glow::ShaderVersion::get(gl);
+        if !version.is_new_shader_interface() {
+            return Err("OpenGL is too old".into());
+        }
+        // one triangle that covers the window
+        let vertex = "void main() {
+            vec2 p = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1));
+            gl_Position = vec4(p, 0.0, 1.0);
+        }";
+        let fragment = "precision highp float;
+            uniform sampler2D u_frame;
+            uniform vec3 u_tint;
+            out vec4 color;
+            void main() {
+                vec3 c = texelFetch(u_frame, ivec2(gl_FragCoord.xy), 0).rgb;
+                color = vec4(u_tint * dot(c, vec3(0.299, 0.587, 0.114)), 1.0);
+            }";
+        unsafe {
+            let program = gl.create_program()?;
+            for (kind, source) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
+                let shader = gl.create_shader(kind)?;
+                gl.shader_source(shader, &format!("{}\n{source}", version.version_declaration()));
+                gl.compile_shader(shader);
+                if !gl.get_shader_compile_status(shader) {
+                    return Err(gl.get_shader_info_log(shader));
+                }
+                gl.attach_shader(program, shader);
+                gl.delete_shader(shader); // freed together with the program
+            }
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                return Err(gl.get_program_info_log(program));
+            }
+            let vao = gl.create_vertex_array()?;
+            let frame = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(frame));
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::NEAREST as i32);
+            }
+            Ok(TintFilter { program, vao, frame })
+        }
+    }
+
+    fn paint(&self, gl: &eframe::glow::Context, [w, h]: [u32; 2], tint: [f32; 3]) {
+        use eframe::glow::{self, HasContext as _};
+        // egui restores its own OpenGL state after a paint callback
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.frame));
+            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB, 0, 0, w as i32, h as i32, 0);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.program));
+            gl.uniform_1_i32(gl.get_uniform_location(self.program, "u_frame").as_ref(), 0);
+            gl.uniform_3_f32_slice(gl.get_uniform_location(self.program, "u_tint").as_ref(), &tint);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(None);
+        }
+    }
+}
+
+/// Filter shared with the paint callback; created on first use.
+type SharedTintFilter = Arc<Mutex<Option<Result<TintFilter, String>>>>;
+
+/// Recolour everything painted this frame. Call it last.
+fn paint_theme(ctx: &egui::Context, theme: Theme, filter: &SharedTintFilter) {
+    let Some(tint) = theme.tint() else { return };
+    let filter = filter.clone();
+    let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+        let mut filter = filter.lock().unwrap();
+        let filter = filter.get_or_insert_with(|| {
+            let created = TintFilter::new(painter.gl());
+            if let Err(e) = &created {
+                eprintln!("Colour themes are not available: {e}");
+            }
+            created
+        });
+        if let Ok(filter) = filter {
+            filter.paint(painter.gl(), info.screen_size_px, tint);
+        }
+    });
+    // the topmost layer, above menus and tooltips
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("theme")))
+        .add(egui::PaintCallback { rect: ctx.screen_rect(), callback: Arc::new(callback) });
 }
 
 const TITLE_BAR_HEIGHT: f32 = 38.0;
@@ -478,8 +630,8 @@ fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
 }
 
 /// Replaces the Windows title bar: menu, app name and window buttons. Drag it to move the
-/// window, double-click it to maximize. Sets `about` when About is chosen in the menu.
-fn title_bar(ctx: &egui::Context, about: &mut bool) {
+/// window, double-click it to maximize. The menu sets `theme` and `about`.
+fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
     use egui::ViewportCommand as Cmd;
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     egui::TopBottomPanel::top("title_bar")
@@ -510,6 +662,13 @@ fn title_bar(ctx: &egui::Context, about: &mut bool) {
                     let button = egui::Button::new("").min_size(egui::vec2(43.0, TITLE_BAR_HEIGHT));
                     let menu = egui::menu::menu_custom_button(ui, button, |ui| {
                         ui.set_min_width(130.0);
+                        ui.menu_button("Theme", |ui| {
+                            for t in Theme::ALL {
+                                if ui.radio_value(theme, t, t.name()).clicked() {
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         if ui.button("About Fitsy").clicked() {
                             *about = true;
                             ui.close_menu();
@@ -592,12 +751,13 @@ mod title_bar_tests {
     struct Window {
         ctx: egui::Context,
         about: bool,
+        theme: Theme,
         time: f64,
     }
 
     impl Window {
         fn new() -> Self {
-            let mut w = Window { ctx: egui::Context::default(), about: false, time: 0.0 };
+            let mut w = Window { ctx: egui::Context::default(), about: false, theme: Theme::Scopsy, time: 0.0 };
             w.frame(vec![]);
             w
         }
@@ -610,9 +770,9 @@ mod title_bar_tests {
                 events,
                 ..Default::default()
             };
-            let about = &mut self.about;
+            let (theme, about) = (&mut self.theme, &mut self.about);
             let out = self.ctx.run(input, |ctx| {
-                title_bar(ctx, about);
+                title_bar(ctx, theme, about);
                 resize_edges(ctx);
             });
             out.viewport_output.into_values().flat_map(|v| v.commands).collect()
@@ -645,10 +805,22 @@ mod title_bar_tests {
     fn menu_opens_about_and_exits() {
         let mut w = Window::new();
         w.click(pos2(21.0, 19.0));
-        assert_eq!(w.click(pos2(40.0, 54.0)), []);
+        assert_eq!(w.click(pos2(40.0, 75.0)), []);
         assert!(w.about);
         w.click(pos2(21.0, 19.0));
-        assert_eq!(w.click(pos2(40.0, 80.0)), [Cmd::Close]);
+        assert_eq!(w.click(pos2(40.0, 105.0)), [Cmd::Close]);
+    }
+
+    #[test]
+    fn menu_selects_theme() {
+        let mut w = Window::new();
+        for (y, theme) in [(75.0, Theme::Red), (96.0, Theme::Green), (54.0, Theme::Scopsy)] {
+            w.click(pos2(21.0, 19.0));
+            w.click(pos2(40.0, 54.0));
+            w.click(pos2(180.0, y));
+            assert_eq!(w.theme, theme);
+            assert_eq!(Theme::from_name(theme.name()), Some(theme));
+        }
     }
 
     #[test]
@@ -687,16 +859,12 @@ mod title_bar_tests {
     }
 }
 
-/// Modal "About Fitsy" dialog, opened from the title bar menu.
-fn about_dialog(ctx: &egui::Context, open: &mut bool) {
-    if !*open {
-        return;
-    }
-    // dims everything below the title bar and swallows its mouse input;
-    // the title bar stays usable, so the window can still be moved or closed
+/// Dim everything below the title bar and swallow its mouse input while a dialog is open.
+/// The title bar stays usable, so the window can still be moved or closed.
+fn dialog_backdrop(ctx: &egui::Context) {
     let mut below = ctx.screen_rect();
     below.min.y += TITLE_BAR_HEIGHT;
-    egui::Area::new(egui::Id::new("about_backdrop"))
+    egui::Area::new(egui::Id::new("dialog_backdrop"))
         .order(egui::Order::Middle)
         .fixed_pos(below.min)
         .constrain(false)
@@ -704,7 +872,68 @@ fn about_dialog(ctx: &egui::Context, open: &mut bool) {
             ui.allocate_exact_size(below.size(), egui::Sense::click_and_drag());
             ui.painter().rect_filled(below, 0.0, Color32::from_black_alpha(140));
         });
+}
 
+/// What a confirmation dialog does when it is confirmed.
+#[derive(Clone, Debug, PartialEq)]
+enum DialogAction {
+    MoveToRejects(Vec<PathBuf>),
+    RecycleFolder(PathBuf),
+}
+
+/// A question or an error message, drawn by Fitsy itself so that it follows the theme.
+struct MessageDialog {
+    title: &'static str,
+    text: String,
+    action: Option<DialogAction>, // None: just a message with an OK button
+}
+
+/// Show a modal message. Returns true / false once it is confirmed / dismissed with the mouse.
+fn message_dialog(ctx: &egui::Context, dialog: &MessageDialog) -> Option<bool> {
+    dialog_backdrop(ctx);
+    let (mut open, mut answer) = (true, None);
+    egui::Window::new(dialog.title)
+        .id(egui::Id::new("message_dialog"))
+        .order(egui::Order::Foreground) // above the backdrop
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.label(egui::RichText::new(&dialog.text).color(PANEL_TEXT));
+            });
+            ui.add_space(12.0);
+            let row = egui::vec2(ui.available_width(), 24.0);
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = |ui: &mut egui::Ui, text| {
+                    ui.add(egui::Button::new(text).min_size(egui::vec2(76.0, 24.0))).clicked()
+                };
+                if dialog.action.is_none() {
+                    if button(ui, "OK") {
+                        answer = Some(false);
+                    }
+                } else {
+                    if button(ui, "Cancel") {
+                        answer = Some(false);
+                    }
+                    if button(ui, "Move") {
+                        answer = Some(true);
+                    }
+                }
+            });
+        });
+    if open { answer } else { Some(false) }
+}
+
+/// Modal "About Fitsy" dialog, opened from the title bar menu.
+fn about_dialog(ctx: &egui::Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+    dialog_backdrop(ctx);
     let mut close = false;
     egui::Window::new("About Fitsy")
         .order(egui::Order::Foreground) // above the backdrop
@@ -897,6 +1126,44 @@ fn panel_header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui:
         });
 }
 
+/// Shorten a path until it `fits` by dropping leading folders: `…\Lights\a.fit`.
+/// The last part is always kept.
+fn shorten_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut text = path.to_string();
+    let mut rest = path;
+    while !fits(&text) {
+        let Some(i) = rest.find(['\\', '/']).filter(|i| i + 1 < rest.len()) else { break };
+        rest = &rest[i + 1..];
+        text = format!("…{}{rest}", std::path::MAIN_SEPARATOR);
+    }
+    text
+}
+
+#[cfg(all(test, windows))]
+mod shorten_path_tests {
+    use super::shorten_path;
+
+    #[test]
+    fn drops_leading_folders() {
+        let short = |path: &str, max: usize| shorten_path(path, |t| t.chars().count() <= max);
+        assert_eq!(short(r"D:\Astro\M 33\a.fit", 99), r"D:\Astro\M 33\a.fit");
+        assert_eq!(short(r"D:\Astro\M 33\a.fit", 14), r"…\M 33\a.fit");
+        assert_eq!(short(r"D:\Astro\M 33\a.fit", 3), r"…\a.fit");
+        assert_eq!(short(r"D:\", 1), r"D:\");
+        assert_eq!(short("", 0), "");
+    }
+}
+
+/// `panel_header` showing a path, shortened to the available width.
+fn path_header(ui: &mut egui::Ui, path: Option<&Path>, add_right: impl FnOnce(&mut egui::Ui)) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let max = ui.available_width() - 45.0; // margins and room for an icon
+    let width = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::BLACK).size().x);
+    let text = path.map(|p| p.display().to_string()).unwrap_or_default();
+    let text = shorten_path(&text, |t| width(t) <= max);
+    panel_header(ui, &text, add_right);
+}
+
 /// Make scroll bars always visible with an opaque blue handle.
 /// egui paints the handle with the widget `bg_fill` colours, so those are changed on this `ui`;
 /// the originals are returned so the scroll area's content can restore them.
@@ -1064,6 +1331,9 @@ fn lower_thread_priority() {
 struct App {
     pending_dir: Option<PathBuf>,
     show_about: bool,
+    dialog: Option<MessageDialog>,
+    theme: Theme,
+    tint_filter: SharedTintFilter,
     dir: Option<PathBuf>,
     files: Vec<PathBuf>,
     sel: Option<usize>,
@@ -1122,6 +1392,9 @@ impl App {
         App {
             pending_dir: initial,
             show_about: false,
+            dialog: None,
+            theme: Theme::default(),
+            tint_filter: Default::default(),
             dir: None,
             files: vec![],
             sel: None,
@@ -1368,17 +1641,13 @@ impl App {
         }));
     }
 
-    /// File name, navigation and selection above the full image.
+    /// File path, navigation and selection above the full image.
     fn full_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let title = self
-            .sel
-            .and_then(|i| self.files[i].file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let path = self.sel.map(|i| self.files[i].clone());
         egui::Frame::none()
             .inner_margin(egui::Margin { left: GRID_MARGIN, right: 0.0, top: 6.0, bottom: 6.0 })
             .show(ui, |ui| {
-                panel_header(ui, &title, |_| {});
+                path_header(ui, path.as_deref(), |_| {});
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new("Back").small()).on_hover_text("Back to the thumbnails (Esc)").clicked() {
                         self.thumb_mode = true;
@@ -1419,18 +1688,15 @@ impl App {
             });
     }
 
-    /// Folder title and selection buttons above the thumbnail grid.
+    /// Folder path and selection buttons above the thumbnail grid.
     fn thumb_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, recycle: &mut bool) {
         let mut refresh = false;
-        let title = self
-            .dir
-            .as_deref()
-            .map(|d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
         egui::Frame::none()
             .inner_margin(egui::Margin { left: GRID_MARGIN, right: 0.0, top: 6.0, bottom: 6.0 })
             .show(ui, |ui| {
-                panel_header(ui, &title, |ui| refresh = refresh_icon(ui, self.dir.is_some()).clicked());
+                path_header(ui, self.dir.as_deref(), |ui| {
+                    refresh = refresh_icon(ui, self.dir.is_some()).clicked();
+                });
                 ui.horizontal(|ui| {
                     let n = self.selected.len();
                     let all = n == self.files.len();
@@ -1696,36 +1962,37 @@ impl App {
             return;
         };
         if let Err(e) = move_files(&parent, &paths) {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Move failed")
-                .set_description(format!("Some files could not be moved:\n{e}"))
-                .show();
+            self.show_error("Move failed", format!("Some files could not be moved:\n{e}"));
         }
         self.refresh_files(ctx); // moved files drop out of the list
     }
 
-    /// Move a whole folder (the "rejects" folder) to the Windows Recycle Bin, after asking.
-    fn recycle_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        let yes = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Move to Recycle Bin")
-            .set_description(format!(
-                "Move the folder \"{}\" and everything in it to the Recycle Bin?",
-                dir.display()
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes;
-        if !yes {
-            return;
+    fn show_error(&mut self, title: &'static str, text: String) {
+        self.dialog = Some(MessageDialog { title, text, action: None });
+    }
+
+    /// Close the message dialog and, if it was confirmed, do what it asked about.
+    fn answer_dialog(&mut self, confirmed: bool, ctx: &egui::Context) {
+        let action = self.dialog.take().and_then(|d| d.action);
+        match action.filter(|_| confirmed) {
+            Some(DialogAction::MoveToRejects(paths)) => self.reject_files(paths, ctx),
+            Some(DialogAction::RecycleFolder(dir)) => self.recycle_folder(dir, ctx),
+            None => {}
         }
+    }
+
+    /// Ask before moving a whole folder (the "rejects" folder) to the Windows Recycle Bin.
+    fn ask_recycle_folder(&mut self, dir: PathBuf) {
+        self.dialog = Some(MessageDialog {
+            title: "Move to Recycle Bin",
+            text: format!("Move the folder \"{}\" and everything in it to the Recycle Bin?", dir.display()),
+            action: Some(DialogAction::RecycleFolder(dir)),
+        });
+    }
+
+    fn recycle_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
         if let Err(e) = trash::delete(&dir) {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Move to Recycle Bin failed")
-                .set_description(format!("{e}"))
-                .show();
+            self.show_error("Move to Recycle Bin failed", e.to_string());
             return;
         }
         let nr = norm(&dir);
@@ -1799,6 +2066,12 @@ impl App {
                     }
                 }
                 r.context_menu(|ui| {
+                    if ui.button("Open in File Explorer").clicked() {
+                        if let Err(e) = open_in_file_manager(path) {
+                            self.show_error("Cannot open folder", format!("{}\n{e}", path.display()));
+                        }
+                        ui.close_menu();
+                    }
                     if is_fav {
                         if ui.button("Remove from favorites").clicked() {
                             *fav_req = Some((path.to_path_buf(), false));
@@ -1841,7 +2114,8 @@ impl App {
         }
     }
 
-    fn recycle_selected(&mut self, ctx: &egui::Context) {
+    /// Ask before moving the checked files to the "rejects" folder.
+    fn ask_reject_selected(&mut self) {
         let paths: Vec<PathBuf> = self
             .files
             .iter()
@@ -1851,17 +2125,15 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let yes = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Move to rejects")
-            .set_description(format!("Move {} selected file(s) to the \"rejects\" folder?", paths.len()))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes;
-        if !yes {
-            return;
-        }
+        let what = if paths.len() == 1 { "1 selected file".into() } else { format!("{} selected files", paths.len()) };
+        self.dialog = Some(MessageDialog {
+            title: "Move to rejects",
+            text: format!("Move {what} to the \"rejects\" folder?"),
+            action: Some(DialogAction::MoveToRejects(paths)),
+        });
+    }
 
+    fn reject_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let result = move_to_rejects(self.dir.as_deref(), &paths);
 
         let cur = self.sel.map(|i| self.files[i].clone());
@@ -1873,11 +2145,7 @@ impl App {
         self.thumbs_started = false; // the worker's list no longer matches
 
         if let Err(e) = result {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Move failed")
-                .set_description(format!("Some files could not be moved:\n{e}"))
-                .show();
+            self.show_error("Move failed", format!("Some files could not be moved:\n{e}"));
         }
 
         let new_sel = cur
@@ -1912,6 +2180,7 @@ impl eframe::App for App {
             storage.set_string("last_dir", d.to_string_lossy().into_owned());
         }
         storage.set_string("preview_zoom", self.preview_zoom.to_string());
+        storage.set_string("theme", self.theme.name().to_string());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1998,9 +2267,21 @@ impl eframe::App for App {
             self.start_thumbs(ctx);
         }
 
-        // while the About dialog is open, Esc closes it and the other shortcuts are off
-        if self.show_about {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // while a dialog is open, Esc closes it, Enter confirms it and the other shortcuts are off
+        if self.dialog.is_some() || self.show_about {
+            let pressed = |k: Key| {
+                ctx.input(|i| {
+                    i.events.iter().any(
+                        |e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k),
+                    )
+                })
+            };
+            let (esc, enter) = (pressed(Key::Escape), pressed(Key::Enter));
+            if self.dialog.is_some() {
+                if esc || enter {
+                    self.answer_dialog(!esc, ctx);
+                }
+            } else if esc {
                 self.show_about = false;
             }
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
@@ -2113,9 +2394,15 @@ impl eframe::App for App {
         let mut recycle = del && !self.selected.is_empty();
         let mut open_full = false;
 
-        title_bar(ctx, &mut self.show_about);
+        title_bar(ctx, &mut self.theme, &mut self.show_about);
         resize_edges(ctx);
-        about_dialog(ctx, &mut self.show_about);
+        if let Some(dialog) = &self.dialog {
+            if let Some(confirmed) = message_dialog(ctx, dialog) {
+                self.answer_dialog(confirmed, ctx);
+            }
+        } else {
+            about_dialog(ctx, &mut self.show_about);
+        }
 
         // full window width, so it must be added before the side panels
         status_bar(ctx, self.loading, &self.status);
@@ -2207,7 +2494,7 @@ impl eframe::App for App {
                 }
                 self.open_node = None;
                 if let Some(d) = self.recycle_folder_req.take() {
-                    self.recycle_folder(d, ctx);
+                    self.ask_recycle_folder(d);
                 }
                 if let Some((d, add)) = fav_req {
                     if add {
@@ -2438,12 +2725,49 @@ impl eframe::App for App {
             self.thumb_mode = false;
         }
         if recycle {
-            self.recycle_selected(ctx);
+            self.ask_reject_selected();
         }
         if let Some(paths) = self.restore_req.take() {
             self.restore_files(paths, ctx);
         }
 
+        paint_theme(ctx, self.theme, &self.tint_filter);
+    }
+}
+
+#[cfg(test)]
+mod reject_tests {
+    use super::*;
+
+    #[test]
+    fn moves_files_only_when_confirmed() {
+        let dir = std::env::temp_dir().join(format!("fitsy_reject_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.fit"), dir.join("b.fit"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        app.dir = Some(dir.clone());
+        app.files = vec![a.clone(), b.clone()];
+
+        app.ask_reject_selected(); // nothing checked, nothing to ask
+        assert!(app.dialog.is_none());
+
+        app.selected.insert(a.clone());
+        app.ask_reject_selected();
+        assert!(app.dialog.is_some() && a.exists());
+        app.answer_dialog(false, &ctx);
+        assert!(app.dialog.is_none() && a.exists());
+
+        app.ask_reject_selected();
+        app.answer_dialog(true, &ctx);
+        assert!(app.dialog.is_none() && !a.exists() && b.exists());
+        assert!(dir.join("rejects").join("a.fit").exists());
+        assert_eq!(app.files, [b]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -2566,7 +2890,13 @@ fn main() -> eframe::Result<()> {
                 .and_then(|v| v.parse::<u32>().ok())
                 .filter(|v| ZOOM_LEVELS.contains(v))
                 .unwrap_or(400);
-            Ok(Box::new(App::new(initial, zoom)))
+            let mut app = App::new(initial, zoom);
+            app.theme = cc
+                .storage
+                .and_then(|s| s.get_string("theme"))
+                .and_then(|name| Theme::from_name(&name))
+                .unwrap_or_default();
+            Ok(Box::new(app))
         }),
     )
 }
