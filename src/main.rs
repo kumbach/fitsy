@@ -433,6 +433,356 @@ fn style_dark_panel(ui: &mut egui::Ui) {
     v.widgets.inactive.fg_stroke.color = PANEL_TEXT; // list rows, buttons
 }
 
+const TITLE_BAR_HEIGHT: f32 = 38.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Flat minimize / maximize / close button of the title bar.
+fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
+    use egui::{pos2, vec2, Rect};
+    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, TITLE_BAR_HEIGHT), egui::Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() {
+        let bg = if kind == WindowButton::Close { Color32::from_rgb(196, 43, 28) } else { Color32::from_gray(62) };
+        painter.rect_filled(rect, 0.0, bg);
+    }
+    let stroke = egui::Stroke::new(1.4_f32, Color32::from_gray(230));
+    let c = rect.center();
+    let r = 5.5;
+    match kind {
+        WindowButton::Minimize => {
+            painter.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], stroke);
+        }
+        WindowButton::Maximize => {
+            painter.rect_stroke(Rect::from_center_size(c, egui::Vec2::splat(2.0 * r)), 2.0, stroke);
+        }
+        WindowButton::Restore => {
+            let front = Rect::from_min_max(c + vec2(-r, -r + 3.0), c + vec2(r - 3.0, r));
+            painter.rect_stroke(front, 1.5, stroke);
+            // visible part of the window behind it
+            let (left, top, right, bottom) = (front.left() + 3.0, c.y - r, c.x + r, front.bottom() - 3.0);
+            painter.add(egui::Shape::line(vec![pos2(left, top), pos2(right, top), pos2(right, bottom)], stroke));
+        }
+        WindowButton::Close => {
+            painter.line_segment([c - vec2(r, r), c + vec2(r, r)], stroke);
+            painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+        }
+    }
+    resp
+}
+
+/// Replaces the Windows title bar: menu, app name and window buttons. Drag it to move the
+/// window, double-click it to maximize. Sets `about` when About is chosen in the menu.
+fn title_bar(ctx: &egui::Context, about: &mut bool) {
+    use egui::ViewportCommand as Cmd;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    egui::TopBottomPanel::top("title_bar")
+        .resizable(false)
+        .exact_height(TITLE_BAR_HEIGHT)
+        .frame(egui::Frame::none().fill(PANEL_BG))
+        .show(ctx, |ui| {
+            style_dark_panel(ui);
+            // added first, so the buttons on top of it take precedence
+            let bar = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::click_and_drag());
+            if bar.double_clicked() {
+                ctx.send_viewport_cmd(Cmd::Maximized(!maximized));
+            } else if bar.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(Cmd::StartDrag);
+            }
+
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal_centered(|ui| {
+                ui.scope(|ui| {
+                    // flat menu button: only visible as a button while hovered or open
+                    let w = &mut ui.visuals_mut().widgets;
+                    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                        state.rounding = egui::Rounding::ZERO;
+                        state.bg_stroke = egui::Stroke::NONE;
+                        state.expansion = 0.0;
+                    }
+                    let button = egui::Button::new("").min_size(egui::vec2(43.0, TITLE_BAR_HEIGHT));
+                    let menu = egui::menu::menu_custom_button(ui, button, |ui| {
+                        ui.set_min_width(130.0);
+                        if ui.button("About Fitsy").clicked() {
+                            *about = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            ctx.send_viewport_cmd(Cmd::Close);
+                            ui.close_menu();
+                        }
+                    });
+                    let c = menu.response.rect.center();
+                    for dy in [-5.0, 0.0, 5.0] {
+                        let y = egui::vec2(0.0, dy);
+                        let half = egui::vec2(8.0, 0.0);
+                        let stroke = egui::Stroke::new(1.6_f32, Color32::from_gray(230));
+                        ui.painter().line_segment([c + y - half, c + y + half], stroke);
+                    }
+                });
+                let x = ui.cursor().left();
+                ui.painter().vline(x, ui.max_rect().y_range(), egui::Stroke::new(1.0_f32, Color32::from_gray(62)));
+                ui.add_space(14.0);
+                let name = egui::RichText::new("Fitsy").size(16.0).color(Color32::from_gray(230));
+                ui.add(egui::Label::new(name).selectable(false));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if window_button(ui, WindowButton::Close).clicked() {
+                        ctx.send_viewport_cmd(Cmd::Close);
+                    }
+                    let kind = if maximized { WindowButton::Restore } else { WindowButton::Maximize };
+                    if window_button(ui, kind).clicked() {
+                        ctx.send_viewport_cmd(Cmd::Maximized(!maximized));
+                    }
+                    if window_button(ui, WindowButton::Minimize).clicked() {
+                        ctx.send_viewport_cmd(Cmd::Minimized(true));
+                    }
+                });
+            });
+        });
+}
+
+/// Without the Windows frame the window edges must be made draggable by hand.
+fn resize_edges(ctx: &egui::Context) {
+    use egui::{pos2, CursorIcon, Rect, ResizeDirection as Dir};
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let s = ctx.screen_rect();
+    let (edge, corner) = (4.0, 10.0);
+    let (l, r, t, b) = (s.left(), s.right(), s.top(), s.bottom());
+    let zone = |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let zones = [
+        (Dir::North, CursorIcon::ResizeVertical, zone(l + corner, t, r - corner, t + edge)),
+        (Dir::South, CursorIcon::ResizeVertical, zone(l + corner, b - edge, r - corner, b)),
+        (Dir::West, CursorIcon::ResizeHorizontal, zone(l, t + corner, l + edge, b - corner)),
+        (Dir::East, CursorIcon::ResizeHorizontal, zone(r - edge, t + corner, r, b - corner)),
+        (Dir::NorthWest, CursorIcon::ResizeNwSe, zone(l, t, l + corner, t + edge)),
+        (Dir::NorthEast, CursorIcon::ResizeNeSw, zone(r - corner, t, r, t + edge)),
+        (Dir::SouthWest, CursorIcon::ResizeNeSw, zone(l, b - corner, l + corner, b)),
+        (Dir::SouthEast, CursorIcon::ResizeNwSe, zone(r - corner, b - corner, r, b)),
+    ];
+    for (i, (dir, cursor, rect)) in zones.into_iter().enumerate() {
+        let resp = egui::Area::new(egui::Id::new(("resize_edge", i)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .constrain(false)
+            .show(ctx, |ui| ui.allocate_exact_size(rect.size(), egui::Sense::drag()).1)
+            .inner
+            .on_hover_cursor(cursor);
+        if resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_bar_tests {
+    use super::*;
+    use egui::{pos2, Pos2, ViewportCommand as Cmd};
+
+    struct Window {
+        ctx: egui::Context,
+        about: bool,
+        time: f64,
+    }
+
+    impl Window {
+        fn new() -> Self {
+            let mut w = Window { ctx: egui::Context::default(), about: false, time: 0.0 };
+            w.frame(vec![]);
+            w
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Cmd> {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let about = &mut self.about;
+            let out = self.ctx.run(input, |ctx| {
+                title_bar(ctx, about);
+                resize_edges(ctx);
+            });
+            out.viewport_output.into_values().flat_map(|v| v.commands).collect()
+        }
+
+        fn button(pos: Pos2, pressed: bool) -> egui::Event {
+            let button = egui::PointerButton::Primary;
+            egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+        }
+
+        fn click(&mut self, pos: Pos2) -> Vec<Cmd> {
+            let mut cmds = self.frame(vec![egui::Event::PointerMoved(pos)]);
+            cmds.extend(self.frame(vec![Self::button(pos, true)]));
+            cmds.extend(self.frame(vec![Self::button(pos, false)]));
+            self.time += 1.0; // not a double click
+            cmds.extend(self.frame(vec![]));
+            cmds
+        }
+    }
+
+    #[test]
+    fn window_buttons() {
+        let mut w = Window::new();
+        assert_eq!(w.click(pos2(777.0, 19.0)), [Cmd::Close]);
+        assert_eq!(w.click(pos2(731.0, 19.0)), [Cmd::Maximized(true)]);
+        assert_eq!(w.click(pos2(685.0, 19.0)), [Cmd::Minimized(true)]);
+    }
+
+    #[test]
+    fn menu_opens_about_and_exits() {
+        let mut w = Window::new();
+        w.click(pos2(21.0, 19.0));
+        assert_eq!(w.click(pos2(40.0, 54.0)), []);
+        assert!(w.about);
+        w.click(pos2(21.0, 19.0));
+        assert_eq!(w.click(pos2(40.0, 80.0)), [Cmd::Close]);
+    }
+
+    #[test]
+    fn drag_moves_and_double_click_maximizes() {
+        let mut w = Window::new();
+        let pos = pos2(400.0, 19.0);
+        w.frame(vec![egui::Event::PointerMoved(pos)]);
+        w.frame(vec![Window::button(pos, true)]);
+        assert_eq!(w.frame(vec![egui::Event::PointerMoved(pos2(420.0, 25.0))]), [Cmd::StartDrag]);
+        w.frame(vec![Window::button(pos, false)]);
+        w.time += 1.0;
+
+        let mut cmds = vec![];
+        for pressed in [true, false, true, false] {
+            cmds.extend(w.frame(vec![egui::Event::PointerMoved(pos), Window::button(pos, pressed)]));
+        }
+        assert_eq!(cmds, [Cmd::Maximized(true)]);
+    }
+
+    #[test]
+    fn edges_resize() {
+        use egui::ResizeDirection as Dir;
+        for (x, y, dir) in [
+            (1.0, 300.0, Dir::West),
+            (799.0, 300.0, Dir::East),
+            (400.0, 1.0, Dir::North),
+            (400.0, 599.0, Dir::South),
+            (2.0, 2.0, Dir::NorthWest),
+            (798.0, 2.0, Dir::NorthEast),
+            (2.0, 598.0, Dir::SouthWest),
+            (798.0, 598.0, Dir::SouthEast),
+        ] {
+            let mut w = Window::new();
+            assert_eq!(w.click(pos2(x, y)), [Cmd::BeginResize(dir)], "at {x},{y}");
+        }
+    }
+}
+
+/// Modal "About Fitsy" dialog, opened from the title bar menu.
+fn about_dialog(ctx: &egui::Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+    // dims everything below the title bar and swallows its mouse input;
+    // the title bar stays usable, so the window can still be moved or closed
+    let mut below = ctx.screen_rect();
+    below.min.y += TITLE_BAR_HEIGHT;
+    egui::Area::new(egui::Id::new("about_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(below.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(below.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(below, 0.0, Color32::from_black_alpha(140));
+        });
+
+    let mut close = false;
+    egui::Window::new("About Fitsy")
+        .order(egui::Order::Foreground) // above the backdrop
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Fitsy").size(24.0).strong());
+                ui.label("FIT Viewer for Astrophotographers");
+                ui.add_space(8.0);
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.label("Author: Kevin Umbach");
+                ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
+                ui.add_space(10.0);
+                close = ui.button("Close").clicked();
+            });
+            ui.add_space(4.0);
+        });
+    if close {
+        *open = false;
+    }
+}
+
+#[cfg(test)]
+mod about_dialog_tests {
+    use super::*;
+
+    /// Click and scroll the app next to the dialog; returns (button clicked, scroll offset).
+    fn use_app(mut open: bool) -> (bool, f32) {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(60.0, 100.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -200.0),
+            modifiers: Default::default(),
+        };
+        let was_open = open;
+        let (mut clicked, mut offset) = (false, 0.0);
+        let frames = [vec![], vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![wheel]];
+        for (i, events) in frames.into_iter().chain((0..10).map(|_| vec![])).enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(i as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                about_dialog(ctx, &mut open);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical().show(ui, |ui| {
+                        clicked |= ui.add_sized([200.0, 3000.0], egui::Button::new("app")).clicked();
+                    });
+                    offset = out.state.offset.y;
+                });
+            });
+        }
+        assert_eq!(open, was_open, "clicking beside the dialog must not close it");
+        (clicked, offset)
+    }
+
+    #[test]
+    fn blocks_the_app_while_open() {
+        assert_eq!(use_app(true), (false, 0.0));
+        let (clicked, offset) = use_app(false);
+        assert!(clicked && offset > 0.0);
+    }
+}
+
 const STATUS_BAR_HEIGHT: f32 = 27.0;
 
 /// Bottom bar: loading spinner and error text. Fixed height, so it doesn't jump as they come and go.
@@ -616,9 +966,32 @@ fn capture_label(name: &str) -> Option<String> {
     })
 }
 
+/// Exposure time from the FITS header, e.g. "60s" or "0.5s".
+fn exposure_label(cards: &[Card]) -> Option<String> {
+    let seconds = ["EXPTIME", "EXPOSURE"].iter().find_map(|key| {
+        let card = cards.iter().find(|c| c.key == *key)?;
+        card.value.replace(['D', 'd'], "E").parse::<f64>().ok() // FITS allows 1.5D2 for 1.5E2
+    })?;
+    (seconds > 0.0 && seconds.is_finite()).then(|| format!("{}s", (seconds * 1e6).round() / 1e6))
+}
+
 #[cfg(test)]
 mod capture_label_tests {
-    use super::capture_label;
+    use super::{capture_label, exposure_label, Card};
+
+    #[test]
+    fn formats_exposure() {
+        let label = |cards: &[(&str, &str)]| {
+            let card = |&(k, v): &(&str, &str)| Card { key: k.into(), value: v.into(), comment: String::new() };
+            exposure_label(&cards.iter().map(card).collect::<Vec<_>>())
+        };
+        assert_eq!(label(&[("EXPOSURE", "10."), ("EXPTIME", "10.")]).as_deref(), Some("10s"));
+        assert_eq!(label(&[("EXPOSURE", "0.50")]).as_deref(), Some("0.5s"));
+        assert_eq!(label(&[("EXPTIME", "1.2D2")]).as_deref(), Some("120s"));
+        assert_eq!(label(&[("EXPTIME", "n/a"), ("EXPOSURE", "60.0")]).as_deref(), Some("60s"));
+        assert_eq!(label(&[("EXPTIME", "0")]), None);
+        assert_eq!(label(&[("GAIN", "80")]), None);
+    }
 
     #[test]
     fn reads_stamp_from_name() {
@@ -644,6 +1017,7 @@ struct ThumbMsg {
     gen: u64,
     path: PathBuf,
     size: Option<u64>,
+    exposure: Option<String>,
     image: Option<egui::ColorImage>,
 }
 
@@ -689,6 +1063,7 @@ fn lower_thread_priority() {
 
 struct App {
     pending_dir: Option<PathBuf>,
+    show_about: bool,
     dir: Option<PathBuf>,
     files: Vec<PathBuf>,
     sel: Option<usize>,
@@ -721,6 +1096,7 @@ struct App {
     thumb_size: f32, // longer side of a thumbnail image in points (slider)
     thumb_aspect: Option<f32>, // width / height of the folder's images (from the first one decoded)
     file_sizes: HashMap<PathBuf, u64>, // bytes, reported by the thumbnail worker
+    exposures: HashMap<PathBuf, String>, // exposure times, reported by the thumbnail worker
     cols: usize,
     thumb_page_rows: usize, // visible thumbnail rows (for PageUp/PageDown)
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
@@ -745,6 +1121,7 @@ impl App {
         let (scan_tx, scan_rx) = channel();
         App {
             pending_dir: initial,
+            show_about: false,
             dir: None,
             files: vec![],
             sel: None,
@@ -777,6 +1154,7 @@ impl App {
             thumb_size: 220.0,
             thumb_aspect: None,
             file_sizes: HashMap::new(),
+            exposures: HashMap::new(),
             cols: 1,
             thumb_page_rows: 1,
             thumbs: HashMap::new(),
@@ -822,6 +1200,7 @@ impl App {
         self.thumb_failed.clear();
         self.thumb_aspect = None;
         self.file_sizes.clear();
+        self.exposures.clear();
         self.thumbs_started = false;
         self.tex = None;
         self.cards.clear();
@@ -972,13 +1351,15 @@ impl App {
                     let bytes = std::fs::read(&path).ok();
                     drop(reading);
 
-                    let image = match bytes.as_deref().map(|b| process_with(b, THUMB, &cancelled)) {
+                    let loaded = match bytes.as_deref().map(|b| process_with(b, THUMB, &cancelled)) {
                         Some(Err(e)) if e == "cancelled" => return,
-                        Some(Ok(l)) => Some(l.image),
+                        Some(Ok(l)) => Some(l),
                         _ => None,
                     };
+                    let exposure = loaded.as_ref().and_then(|l| exposure_label(&l.cards));
+                    let image = loaded.map(|l| l.image);
                     let size = bytes.map(|b| b.len() as u64);
-                    if tx.send(ThumbMsg { gen, path, size, image }).is_err() {
+                    if tx.send(ThumbMsg { gen, path, size, exposure, image }).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -1180,7 +1561,7 @@ impl App {
                         ));
                     }
 
-                    // caption: capture time (or file name), then file size (or a problem), each on one line
+                    // caption: capture time (or file name), then file size and exposure time (or a problem)
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let caption = |text: String, size: f32, color: Color32, y: f32| {
                         let mut job =
@@ -1197,6 +1578,15 @@ impl App {
                         if let Some(&bytes) = self.file_sizes.get(path) {
                             let text = format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
                             caption(text, 11.5, Color32::from_gray(140), 20.0);
+                        }
+                        if let Some(exposure) = self.exposures.get(path) {
+                            painter.text(
+                                pos2(area.max.x, area.max.y + 20.0),
+                                Align2::RIGHT_TOP,
+                                exposure,
+                                FontId::proportional(11.5),
+                                Color32::from_gray(140),
+                            );
                         }
                     }
 
@@ -1246,6 +1636,7 @@ impl App {
         self.thumbs.retain(|p, _| present.contains(p));
         self.thumb_failed.retain(|p| present.contains(p));
         self.file_sizes.retain(|p, _| present.contains(p));
+        self.exposures.retain(|p, _| present.contains(p));
         self.thumbs_started = false; // lets the worker pick up any new files
         self.highlight = hl
             .iter()
@@ -1574,12 +1965,15 @@ impl eframe::App for App {
 
         // thumbnails arriving from the worker (upload a limited batch per frame)
         let mut got = 0;
-        while let Ok(ThumbMsg { gen, path: p, size, image }) = self.thumb_rx.try_recv() {
+        while let Ok(ThumbMsg { gen, path: p, size, exposure, image }) = self.thumb_rx.try_recv() {
             if gen != self.thumb_gen.load(Ordering::SeqCst) {
                 continue;
             }
             if let Some(size) = size {
                 self.file_sizes.insert(p.clone(), size);
+            }
+            if let Some(exposure) = exposure {
+                self.exposures.insert(p.clone(), exposure);
             }
             match image {
                 Some(ci) => {
@@ -1602,6 +1996,14 @@ impl eframe::App for App {
         }
         if self.thumb_mode && !self.thumbs_started && !self.files.is_empty() {
             self.start_thumbs(ctx);
+        }
+
+        // while the About dialog is open, Esc closes it and the other shortcuts are off
+        if self.show_about {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.show_about = false;
+            }
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
         }
 
         // keyboard: arrows = navigate, Space = toggle select, Delete = recycle selected
@@ -1711,6 +2113,10 @@ impl eframe::App for App {
         let mut recycle = del && !self.selected.is_empty();
         let mut open_full = false;
 
+        title_bar(ctx, &mut self.show_about);
+        resize_edges(ctx);
+        about_dialog(ctx, &mut self.show_about);
+
         // full window width, so it must be added before the side panels
         status_bar(ctx, self.loading, &self.status);
 
@@ -1722,15 +2128,6 @@ impl eframe::App for App {
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
-                // ── about (bottom of the left panel, below the folder tree) ──
-                egui::TopBottomPanel::bottom("about").resizable(false).show_inside(ui, |ui| {
-                    panel_header(ui, "About Fitsy", |_| {});
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                    ui.label("Author: Kevin Umbach");
-                    ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
-                    ui.add_space(2.0);
-                });
-
                 // ── favorites ──
                 let mut fav_pick: Option<PathBuf> = None;
                 let mut fav_remove: Option<PathBuf> = None;
@@ -2141,6 +2538,8 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 850.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_decorations(false) // see title_bar()
             .with_icon(app_icon()),
         // window position, panel sizes and last folder: settings.cfg next to the exe
         persistence_path: Some(exe_dir_file("settings.cfg")),
@@ -2150,6 +2549,8 @@ fn main() -> eframe::Result<()> {
         "Fitsy - FIT Viewer for Astrophotographers",
         opts,
         Box::new(|cc| {
+            // the whole app is dark: menus and dialogs shouldn't follow the system theme
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             // eframe restores all egui state; start with every scroll bar at its default position
             cc.egui_ctx.data_mut(|d| d.remove_by_type::<egui::scroll_area::State>());
             // reopen the folder from last time (if it still exists)
