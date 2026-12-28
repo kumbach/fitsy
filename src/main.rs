@@ -5,6 +5,8 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 
+mod import;
+
 // ───────────────────────── FITS parsing ─────────────────────────
 
 struct Card {
@@ -289,6 +291,33 @@ fn move_to_rejects(dir: Option<&Path>, paths: &[PathBuf]) -> Result<(), String> 
     move_files(&rej, paths)
 }
 
+#[cfg(windows)]
+fn list_drives() -> Vec<PathBuf> {
+    // bitmask of available drive letters; cheap, never touches the drives themselves
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1u32 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn list_drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
+}
+
+/// Rename a folder. A file in it may still be open for a moment, so try for up to a second.
+fn rename_retrying(old: &Path, new: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(old, new) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            result => return result,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::rename(old, new)
+}
+
 fn is_rejects_dir(p: &Path) -> bool {
     p.file_name()
         .map(|n| n.to_string_lossy().eq_ignore_ascii_case("rejects"))
@@ -333,18 +362,25 @@ fn move_files(dest_dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
     if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
 }
 
+fn is_fit_name(name: &Path) -> bool {
+    let ext = name.extension().and_then(|e| e.to_str());
+    ext.is_some_and(|e| e.eq_ignore_ascii_case("fit") || e.eq_ignore_ascii_case("fits"))
+}
+
+/// Number of FIT files directly in a folder.
+fn count_fits(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| is_fit_name(Path::new(&e.file_name()))).count())
+        .unwrap_or(0)
+}
+
 /// All .fit / .fits files directly inside `dir`, sorted by path.
 fn scan_dir(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.path())
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("fit") || e.eq_ignore_ascii_case("fits"))
-                        .unwrap_or(false)
-                })
+                .filter(|p| is_fit_name(p))
                 .collect()
         })
         .unwrap_or_default();
@@ -1284,15 +1320,20 @@ fn remove_icon(ui: &mut egui::Ui) -> egui::Response {
 /// Panel title: full-width light-blue bar with black bold text; `add_right` adds
 /// extra widgets (e.g. a Refresh button) after the label.
 fn panel_header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui::Ui)) {
+    header_bar(ui, |ui| {
+        ui.label(egui::RichText::new(text).strong().color(Color32::BLACK));
+        add_right(ui);
+    });
+}
+
+/// The bar of a panel title, with any contents.
+fn header_bar(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(Color32::from_rgb(190, 190, 190))
         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(text).strong().color(Color32::BLACK));
-                add_right(ui);
-            });
+            ui.horizontal(contents);
         });
 }
 
@@ -1324,14 +1365,18 @@ mod shorten_path_tests {
     }
 }
 
-/// `panel_header` showing a path, shortened to the available width.
-fn path_header(ui: &mut egui::Ui, path: Option<&Path>, add_right: impl FnOnce(&mut egui::Ui)) {
+/// Panel title showing a path, shortened to the available width; `add_left` adds
+/// widgets before it.
+fn path_header(ui: &mut egui::Ui, path: Option<&Path>, add_left: impl FnOnce(&mut egui::Ui)) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let max = ui.available_width() - 45.0; // margins and room for an icon
     let width = |t: &str| ui.fonts(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::BLACK).size().x);
     let text = path.map(|p| p.display().to_string()).unwrap_or_default();
     let text = shorten_path(&text, |t| width(t) <= max);
-    panel_header(ui, &text, add_right);
+    header_bar(ui, |ui| {
+        add_left(ui);
+        ui.label(egui::RichText::new(text).strong().color(Color32::BLACK));
+    });
 }
 
 /// Make scroll bars always visible with an opaque gray handle.
@@ -1502,6 +1547,8 @@ struct App {
     pending_dir: Option<PathBuf>,
     show_about: bool,
     dialog: Option<MessageDialog>,
+    import: Option<import::Import>, // the "Import folder" dialog
+    import_from: Option<PathBuf>,   // where it was browsing last time
     theme: Theme,
     tint_filter: SharedTintFilter,
     dir: Option<PathBuf>,
@@ -1524,6 +1571,9 @@ struct App {
     children: HashMap<PathBuf, Option<Vec<PathBuf>>>, // sub-folders of expanded tree nodes (None = being listed)
     children_tx: Sender<(PathBuf, Vec<PathBuf>)>,
     children_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    fit_counts: HashMap<String, usize>, // FIT files per folder in the tree (normalised path)
+    counts_tx: Sender<(PathBuf, usize)>,
+    counts_rx: Receiver<(PathBuf, usize)>,
     scan_gen: u64, // identifies the latest folder scan
     scan_tx: Sender<(u64, Vec<PathBuf>)>,
     scan_rx: Receiver<(u64, Vec<PathBuf>)>,
@@ -1557,11 +1607,14 @@ impl App {
         let (tx, rx) = channel();
         let (thumb_tx, thumb_rx) = sync_channel(THUMB_BACKLOG);
         let (children_tx, children_rx) = channel();
+        let (counts_tx, counts_rx) = channel();
         let (scan_tx, scan_rx) = channel();
         App {
             pending_dir: initial,
             show_about: false,
             dialog: None,
+            import: None,
+            import_from: None,
             theme: Theme::default(),
             tint_filter: Default::default(),
             dir: None,
@@ -1584,6 +1637,9 @@ impl App {
             children: HashMap::new(),
             children_tx,
             children_rx,
+            fit_counts: HashMap::new(),
+            counts_tx,
+            counts_rx,
             scan_gen: 0,
             scan_tx,
             scan_rx,
@@ -1661,14 +1717,48 @@ impl App {
 
     /// List sub-folders in the background; the results arrive through `children_rx`.
     fn list_children(&self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let (tx, ctx) = (self.children_tx.clone(), ctx.clone());
+        let (tx, counts_tx, ctx) = (self.children_tx.clone(), self.counts_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let mut to_count = paths.clone();
             for p in paths {
                 let kids = list_subdirs(&p);
+                to_count.extend(kids.iter().cloned());
                 let _ = tx.send((p, kids));
                 ctx.request_repaint();
             }
+            // the numbers follow once all the names are known: they take longer
+            let mut done = HashSet::new();
+            for p in to_count.into_iter().filter(|p| done.insert(p.clone())) {
+                let n = count_fits(&p);
+                let _ = counts_tx.send((p, n));
+                ctx.request_repaint();
+            }
         });
+    }
+
+    /// Count the FIT files of one folder in the background.
+    fn count_files(&self, dir: PathBuf, ctx: &egui::Context) {
+        let (tx, ctx) = (self.counts_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let n = count_fits(&dir);
+            let _ = tx.send((dir, n));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The files of the open folder are known, so its number in the tree is too.
+    fn update_open_count(&mut self) {
+        if let Some(dir) = &self.dir {
+            self.fit_counts.insert(norm(dir), self.files.len());
+        }
+    }
+
+    /// Text of a folder in the tree: its name and, if it has any, the number of FIT files.
+    fn tree_label(&self, path: &Path) -> String {
+        match self.fit_counts.get(&norm(path)) {
+            Some(&n) if n > 0 => format!("{} ({n})", folder_label(path)),
+            _ => folder_label(path),
+        }
     }
 
     /// Add a sub-folder that may be missing from the tree, without selecting it.
@@ -2092,6 +2182,7 @@ impl App {
 
         self.scan_gen += 1; // supersedes a scan that is still running
         self.files = scan_dir(&dir);
+        self.update_open_count();
         let present: HashSet<PathBuf> = self.files.iter().cloned().collect();
         self.selected.retain(|p| present.contains(p));
         self.thumbs.retain(|p, _| present.contains(p));
@@ -2189,6 +2280,7 @@ impl App {
         if let Err(e) = move_files(&parent, &paths) {
             self.show_error("Move failed", format!("Some files could not be moved:\n{e}"));
         }
+        self.count_files(parent, ctx);
         self.refresh_files(ctx); // moved files drop out of the list
     }
 
@@ -2292,18 +2384,23 @@ impl App {
             return Err(format!("\"{name}\" already exists"));
         }
         self.stop_reading(old);
-        // the full image may still be loading: try again for a moment
-        let mut result = std::fs::rename(old, &new);
-        for _ in 0..20 {
-            if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
-                break;
+        rename_retrying(old, &new).map_err(|e| format!("Could not rename the folder: {e}"))?;
+        self.folder_moved(old, &new);
+        for kids in self.children.values_mut().flatten() {
+            if let Some(kid) = kids.iter_mut().find(|k| norm(k) == norm(old)) {
+                *kid = new.clone();
+                kids.sort_by_key(|p| folder_label(p).to_lowercase());
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            result = std::fs::rename(old, &new);
         }
-        result.map_err(|e| format!("Could not rename the folder: {e}"))?;
+        if self.tree_root.as_deref() == Some(new.as_path()) {
+            self.open_node = Some(norm(&new));
+        }
+        Ok(())
+    }
 
-        let moved = |p: &Path| moved_path(p, old, &new);
+    /// Make everything that refers to a folder follow it to its new path.
+    fn folder_moved(&mut self, old: &Path, new: &Path) {
+        let moved = |p: &Path| moved_path(p, old, new);
         for f in &mut self.favorites {
             if let Some(p) = moved(f) {
                 *f = p;
@@ -2315,14 +2412,10 @@ impl App {
         }
         // sub-folders are listed again under their new path
         self.children.retain(|k, _| !contains(old, k));
-        for kids in self.children.values_mut().flatten() {
-            if let Some(kid) = kids.iter_mut().find(|k| norm(k) == norm(old)) {
-                *kid = new.clone();
-                kids.sort_by_key(|p| folder_label(p).to_lowercase());
-            }
-        }
-        if self.tree_root.as_deref() == Some(new.as_path()) {
-            self.open_node = Some(norm(&new));
+        let count = self.fit_counts.remove(&norm(old));
+        self.fit_counts.retain(|k, _| !contains(old, Path::new(k)));
+        if let Some(n) = count {
+            self.fit_counts.insert(norm(new), n);
         }
 
         if let Some(dir) = self.dir.as_deref().and_then(moved) {
@@ -2340,7 +2433,59 @@ impl App {
             rekey(&mut self.exposures, moved);
             self.thumb_failed = self.thumb_failed.drain().map(|p| moved(&p).unwrap_or(p)).collect();
         }
-        Ok(())
+    }
+
+    fn start_import(&mut self, source: PathBuf, moving: bool, ctx: &egui::Context) {
+        if moving {
+            self.stop_reading(&source);
+        }
+        if let Some(import) = &mut self.import {
+            import.start(source, moving, ctx);
+        }
+    }
+
+    /// Show an imported folder in the tree, without selecting it.
+    fn finish_import(&mut self, done: import::Imported, ctx: &egui::Context) {
+        self.close_import();
+        let was_inside = done.moved && self.dir.as_deref().is_some_and(|d| contains(&done.source, d));
+        if done.moved {
+            self.folder_moved(&done.source, &done.target);
+            for kids in self.children.values_mut().flatten() {
+                kids.retain(|k| norm(k) != norm(&done.source));
+            }
+        }
+        self.show_in_tree(&done.target, true, ctx);
+        if done.merged {
+            // both may have been favorites
+            let mut seen = HashSet::new();
+            self.favorites.retain(|f| seen.insert(norm(f)));
+            self.save_favorites();
+            // list and count again what is known of the target
+            let mut known: Vec<PathBuf> =
+                self.children.keys().filter(|k| contains(&done.target, k)).cloned().collect();
+            known.push(done.target.clone());
+            self.list_children(known, ctx);
+        }
+        if let Some(dir) = self.dir.clone() {
+            if done.merged && was_inside {
+                self.set_dir(dir, ctx); // files may have got another name
+            } else if contains(&done.target, &dir) || contains(&done.source, &dir) {
+                self.refresh_files(ctx);
+            }
+        }
+        if let Some(note) = done.note {
+            self.show_error("Import folder", note);
+        }
+    }
+
+    fn close_import(&mut self) {
+        if let Some(import) = self.import.take() {
+            self.import_from = import.location();
+        }
+    }
+
+    fn importing(&self) -> bool {
+        self.import.as_ref().is_some_and(|i| i.running())
     }
 
     /// Ask before moving a whole folder to the Windows Recycle Bin.
@@ -2366,6 +2511,7 @@ impl App {
         };
         // forget cached listings of the folder and of its parent
         self.children.retain(|k, _| !inside(k.as_path()));
+        self.fit_counts.retain(|k, _| !inside(Path::new(k)));
         if let Some(parent) = dir.parent() {
             self.list_children(vec![parent.to_path_buf()], ctx);
         }
@@ -2400,7 +2546,6 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         path: &Path,
-        label: &str,
         picked: &mut Option<PathBuf>,
         fav_req: &mut Option<(PathBuf, bool)>, // (folder, add?)
     ) {
@@ -2422,7 +2567,7 @@ impl App {
 
         state
             .show_header(ui, |ui| {
-                let r = ui.selectable_label(is_cur, label);
+                let r = ui.selectable_label(is_cur, self.tree_label(path));
                 if r.clicked() {
                     *picked = Some(path.to_path_buf());
                 }
@@ -2454,6 +2599,10 @@ impl App {
                         self.ask_new_folder(path.to_path_buf());
                         ui.close_menu();
                     }
+                    if ui.button("Import…").clicked() {
+                        self.import = Some(import::Import::new(path.to_path_buf(), self.import_from.clone(), ui.ctx()));
+                        ui.close_menu();
+                    }
                     if !is_drive {
                         if ui.button("Rename…").clicked() {
                             self.ask_rename_folder(path.to_path_buf());
@@ -2476,8 +2625,7 @@ impl App {
                     return;
                 };
                 for k in kids {
-                    let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.tree_node(ui, &k, &name, picked, fav_req);
+                    self.tree_node(ui, &k, picked, fav_req);
                 }
             });
     }
@@ -2515,12 +2663,14 @@ impl App {
         let result = move_to_rejects(self.dir.as_deref(), &paths);
         if let Some(rejects) = rejects.filter(|r| r.exists()) {
             self.show_in_tree(&rejects, !existed, ctx);
+            self.count_files(rejects, ctx);
         }
 
         let cur = self.sel.map(|i| self.files[i].clone());
         let old = self.sel.unwrap_or(0);
         // keep whatever is still on disk (robust even if some deletes failed)
         self.files.retain(|p| p.exists());
+        self.update_open_count();
         self.selected.retain(|p| p.exists());
         self.thumbs.retain(|p, _| p.exists());
         self.thumbs_started = false; // the worker's list no longer matches
@@ -2564,6 +2714,8 @@ impl eframe::App for App {
         storage.set_string("theme", self.theme.name().to_string());
         let root = self.tree_root.as_deref().map(|r| r.to_string_lossy().into_owned());
         storage.set_string("favorite", root.unwrap_or_default());
+        let from = self.import_from.as_deref().map(|d| d.to_string_lossy().into_owned());
+        storage.set_string("import_from", from.unwrap_or_default());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2577,11 +2729,15 @@ impl eframe::App for App {
                 *entry = Some(kids);
             }
         }
+        while let Ok((path, n)) = self.counts_rx.try_recv() {
+            self.fit_counts.insert(norm(&path), n);
+        }
         while let Ok((gen, files)) = self.scan_rx.try_recv() {
             if gen != self.scan_gen {
                 continue;
             }
             self.files = files;
+            self.update_open_count();
             if self.files.is_empty() {
                 self.loading = false;
             } else {
@@ -2646,13 +2802,18 @@ impl eframe::App for App {
                 break;
             }
         }
-        if self.thumb_mode && !self.thumbs_started && !self.files.is_empty() {
+        // closing the window now would leave half a folder behind
+        if self.importing() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // (a folder that is being moved must not be read)
+        if self.thumb_mode && !self.thumbs_started && !self.files.is_empty() && !self.importing() {
             self.start_thumbs(ctx);
         }
 
         let mut dialog_events = vec![];
         // while a dialog is open, Esc closes it, Enter confirms it and the other shortcuts are off
-        if self.dialog.is_some() || self.show_about {
+        if self.dialog.is_some() || self.import.is_some() || self.show_about {
             let pressed = |k: Key| {
                 ctx.input(|i| {
                     i.events.iter().any(
@@ -2664,6 +2825,10 @@ impl eframe::App for App {
             if self.dialog.is_some() {
                 if esc || enter {
                     self.answer_dialog(!esc, ctx);
+                }
+            } else if let Some(import) = &mut self.import {
+                if esc && import.escape() {
+                    self.close_import();
                 }
             } else if esc {
                 self.show_about = false;
@@ -2785,6 +2950,19 @@ impl eframe::App for App {
             if let Some(confirmed) = message_dialog(ctx, dialog) {
                 self.answer_dialog(confirmed, ctx);
             }
+        } else if let Some(import) = &mut self.import {
+            match import.show(ctx) {
+                Some(import::Outcome::Close) => {
+                    self.close_import();
+                    ctx.request_repaint(); // without the backdrop, or it would swallow the next click
+                }
+                Some(import::Outcome::Start { source, moving }) => self.start_import(source, moving, ctx),
+                Some(import::Outcome::Finished(done)) => {
+                    self.finish_import(done, ctx);
+                    ctx.request_repaint();
+                }
+                None => {}
+            }
         } else {
             about_dialog(ctx, &mut self.show_about);
         }
@@ -2896,7 +3074,7 @@ impl eframe::App for App {
                     let orig = style_scrollbar(ui);
                     egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
                         restore_widget_bg(ui, &orig);
-                        self.tree_node(ui, &root, &folder_label(&root), &mut picked, &mut fav_req);
+                        self.tree_node(ui, &root, &mut picked, &mut fav_req);
                     });
                 });
                 if self.reveal.as_deref().is_some_and(|t| !self.can_reveal(t)) {
@@ -3251,6 +3429,7 @@ mod rename_tests {
         app.files = vec![old.join("lights").join("a.fit")];
         app.selected.insert(app.files[0].clone());
         app.file_sizes.insert(app.files[0].clone(), 1);
+        app.fit_counts.insert(norm(&old), 7);
         app.children.insert(base.clone(), Some(vec![old.clone(), base.join("taken")]));
 
         // refused names keep the dialog open and change nothing
@@ -3270,6 +3449,7 @@ mod rename_tests {
         assert_eq!(app.files, [file.clone()]);
         assert_eq!(app.favorites, [base.clone(), new.clone()]);
         assert_eq!(app.tree_root, Some(new.clone()));
+        assert_eq!(app.tree_label(&new), "new (7)");
         assert_eq!(app.dir, Some(new.join("lights")));
         assert_eq!(app.children[&base], Some(vec![new.clone(), base.join("taken")]));
         assert_eq!(app.file_sizes.get(&file), Some(&1));
@@ -3300,6 +3480,8 @@ mod reject_tests {
         app.dir = Some(dir.clone());
         app.files = vec![a.clone(), b.clone()];
         app.children.insert(dir.clone(), Some(vec![])); // the tree has listed the folder already
+        std::fs::write(dir.join("notes.txt"), "not an image").unwrap();
+        assert_eq!(count_fits(&dir), 2);
 
         app.ask_reject_selected(); // nothing checked, nothing to ask
         assert!(app.dialog.is_none());
@@ -3323,11 +3505,21 @@ mod reject_tests {
         assert_eq!(app.open_node, Some(norm(&dir)));
         assert_eq!(app.dir, Some(dir.clone()));
 
+        // both folders show their new number of files
+        let rejects = dir.join("rejects");
+        while !app.fit_counts.contains_key(&norm(&rejects)) {
+            let (p, n) = app.counts_rx.recv_timeout(wait).unwrap();
+            app.fit_counts.insert(norm(&p), n);
+        }
+        assert_eq!(app.tree_label(&rejects), "rejects (1)");
+        assert_eq!(app.tree_label(&dir), format!("{} (1)", folder_label(&dir)));
+
         // next time it is there already: the tree is left alone
         app.children.insert(listed.0, Some(listed.1));
         app.open_node = None;
         app.reject_files(vec![b], &ctx);
         assert!(app.files.is_empty() && app.open_node.is_none());
+        assert_eq!(app.tree_label(&dir), folder_label(&dir)); // no "(0)"
         assert!(app.children_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3455,6 +3647,8 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or(400);
             let mut app = App::new(initial, zoom);
             app.set_tree_root(cc.storage.and_then(|s| s.get_string("favorite")).map(PathBuf::from));
+            app.import_from =
+                cc.storage.and_then(|s| s.get_string("import_from")).filter(|d| !d.is_empty()).map(PathBuf::from);
             app.check_tree_root(); // in case it is no longer a favorite
             app.theme = cc
                 .storage
