@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 
+mod browse;
 mod import;
 
 // ───────────────────────── FITS parsing ─────────────────────────
@@ -1280,8 +1281,15 @@ mod end_bar_tests {
     }
 }
 
-/// Pencil or trash can button for the black-on-gray panel headers.
-fn folder_icon(ui: &mut egui::Ui, trash: bool, enabled: bool, tip: &str) -> egui::Response {
+#[derive(Clone, Copy, PartialEq)]
+enum HeaderIcon {
+    Add,
+    Rename,
+    Recycle,
+}
+
+/// Plus, pencil or trash can button for the black-on-gray panel headers.
+fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon, enabled: bool, tip: &str) -> egui::Response {
     use egui::{vec2, Shape};
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), sense);
@@ -1292,7 +1300,10 @@ fn folder_icon(ui: &mut egui::Ui, trash: bool, enabled: bool, tip: &str) -> egui
     let color = if enabled { Color32::BLACK } else { Color32::from_gray(130) };
     let stroke = egui::Stroke::new(1.4_f32, color);
     let at = |x: f32, y: f32| rect.center() + vec2(x, y);
-    if trash {
+    if icon == HeaderIcon::Add {
+        painter.line_segment([at(-5.5, 0.0), at(5.5, 0.0)], stroke);
+        painter.line_segment([at(0.0, -5.5), at(0.0, 5.5)], stroke);
+    } else if icon == HeaderIcon::Recycle {
         painter.line_segment([at(-5.5, -4.0), at(5.5, -4.0)], stroke); // lid
         painter.add(Shape::line(vec![at(-2.0, -4.0), at(-2.0, -6.0), at(2.0, -6.0), at(2.0, -4.0)], stroke));
         painter.add(Shape::line(vec![at(-4.0, -4.0), at(-3.3, 6.0), at(3.3, 6.0), at(4.0, -4.0)], stroke));
@@ -1547,6 +1558,7 @@ struct App {
     pending_dir: Option<PathBuf>,
     show_about: bool,
     dialog: Option<MessageDialog>,
+    adding: Option<browse::AddFavorite>, // the "Add favorite" dialog
     import: Option<import::Import>, // the "Import folder" dialog
     import_from: Option<PathBuf>,   // where it was browsing last time
     theme: Theme,
@@ -1614,6 +1626,7 @@ impl App {
             show_about: false,
             dialog: None,
             import: None,
+            adding: None,
             import_from: None,
             theme: Theme::default(),
             tint_filter: Default::default(),
@@ -2813,7 +2826,7 @@ impl eframe::App for App {
 
         let mut dialog_events = vec![];
         // while a dialog is open, Esc closes it, Enter confirms it and the other shortcuts are off
-        if self.dialog.is_some() || self.import.is_some() || self.show_about {
+        if self.dialog.is_some() || self.adding.is_some() || self.import.is_some() || self.show_about {
             let pressed = |k: Key| {
                 ctx.input(|i| {
                     i.events.iter().any(
@@ -2825,6 +2838,11 @@ impl eframe::App for App {
             if self.dialog.is_some() {
                 if esc || enter {
                     self.answer_dialog(!esc, ctx);
+                }
+            } else if self.adding.is_some() {
+                if esc {
+                    self.adding = None;
+                    ctx.request_repaint();
                 }
             } else if let Some(import) = &mut self.import {
                 if esc && import.escape() {
@@ -2950,6 +2968,15 @@ impl eframe::App for App {
             if let Some(confirmed) = message_dialog(ctx, dialog) {
                 self.answer_dialog(confirmed, ctx);
             }
+        } else if let Some(adding) = &mut self.adding {
+            if let Some(choice) = adding.show(ctx) {
+                self.adding = None;
+                if let browse::Choice::Add(dir) = choice {
+                    self.add_favorite(dir.clone());
+                    self.select_favorite(dir, ctx);
+                }
+                ctx.request_repaint(); // without the backdrop, or it would swallow the next click
+            }
         } else if let Some(import) = &mut self.import {
             match import.show(ctx) {
                 Some(import::Outcome::Close) => {
@@ -2988,8 +3015,8 @@ impl eframe::App for App {
                     .show_inside(ui, |ui| {
                         panel_header(ui, "Favorites", |ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let button = ui.add(egui::Button::new("Add…").small());
-                                add_fav = button.on_hover_text("Choose a folder to add to the favorites").clicked();
+                                let tip = "Add a folder to the favorites";
+                                add_fav = header_icon(ui, HeaderIcon::Add, true, tip).clicked();
                             });
                         });
                         let orig = style_scrollbar(ui);
@@ -3052,8 +3079,8 @@ impl eframe::App for App {
                                 d.file_name().is_some() && root.is_some_and(|root| contains(root, d))
                             });
                             let name = target.as_deref().map(folder_label).unwrap_or("the open folder".into());
-                            let recycle = folder_icon(ui, true, target.is_some(), &format!("Move {name} to the Recycle Bin"));
-                            let rename = folder_icon(ui, false, target.is_some(), &format!("Rename {name}"));
+                            let recycle = header_icon(ui, HeaderIcon::Recycle, target.is_some(), &format!("Move {name} to the Recycle Bin"));
+                            let rename = header_icon(ui, HeaderIcon::Rename, target.is_some(), &format!("Rename {name}"));
                             if let Some(dir) = target {
                                 if recycle.clicked() {
                                     self.ask_recycle_folder(dir);
@@ -3067,7 +3094,7 @@ impl eframe::App for App {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.label("No favorites yet");
-                            ui.weak("Click Add… above to choose a folder with your images.");
+                            ui.weak("Click + above to choose a folder with your images.");
                         });
                         return;
                     };
@@ -3291,14 +3318,12 @@ impl eframe::App for App {
 
         // deferred actions
         if add_fav {
-            let mut dlg = rfd::FileDialog::new().set_title("Add a folder to the favorites");
-            if let Some(d) = &self.dir {
-                dlg = dlg.set_directory(d);
-            }
-            if let Some(d) = dlg.pick_folder() {
-                self.add_favorite(d.clone());
-                self.select_favorite(d, ctx);
-            }
+            // next to the favorite in the tree
+            let start = match &self.tree_root {
+                Some(root) => root.parent().map(Path::to_path_buf),
+                None => self.dir.clone(),
+            };
+            self.adding = Some(browse::AddFavorite::new(start, ctx));
         }
         if let Some((i, m)) = clicked {
             if m.shift {
