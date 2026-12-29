@@ -738,6 +738,8 @@ fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
 
 const PROJECT_URL: &str = "https://github.com/kumbach/fitsy";
 const GUIDE_URL: &str = "https://github.com/kumbach/fitsy/wiki";
+/// Web pages at the top of the Help menu.
+const HELP_LINKS: [(&str, &str); 2] = [("Fitsy User Guide", GUIDE_URL), ("Fitsy Project Home", PROJECT_URL)];
 
 /// Replaces the Windows title bar: menu, app name and window buttons. Drag it to move the
 /// window, double-click it to maximize. The menu sets `theme` and `about`.
@@ -780,7 +782,7 @@ fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
                             }
                         });
                         ui.menu_button("Help", |ui| {
-                            for (name, url) in [("Fitsy User Guide", GUIDE_URL), ("Fitsy Project Home", PROJECT_URL)] {
+                            for (name, url) in HELP_LINKS {
                                 if ui.button(name).clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab(url)); // in the default browser
                                     ui.close_menu();
@@ -932,7 +934,7 @@ mod title_bar_tests {
         assert_eq!(w.click(pos2(180.0, 126.0)), []);
         assert!(w.about && w.url.is_none());
         w.about = false;
-        for (y, url) in [(75.0, PROJECT_URL), (96.0, GUIDE_URL)] {
+        for (y, (_, url)) in [75.0, 96.0].into_iter().zip(HELP_LINKS) {
             w.click(pos2(21.0, 19.0));
             w.click(pos2(40.0, 75.0));
             w.click(pos2(180.0, y));
