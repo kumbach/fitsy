@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 
 mod browse;
 mod import;
+mod move_to;
 mod settings;
 
 // ───────────────────────── FITS parsing ─────────────────────────
@@ -735,6 +736,8 @@ fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
     resp
 }
 
+const PROJECT_URL: &str = "https://github.com/kumbach/fitsy";
+
 /// Replaces the Windows title bar: menu, app name and window buttons. Drag it to move the
 /// window, double-click it to maximize. The menu sets `theme` and `about`.
 fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
@@ -775,10 +778,17 @@ fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
                                 }
                             }
                         });
-                        if ui.button("About Fitsy").clicked() {
-                            *about = true;
-                            ui.close_menu();
-                        }
+                        ui.menu_button("Help", |ui| {
+                            if ui.button("Fitsy Website").clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(PROJECT_URL)); // in the default browser
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("About Fitsy").clicked() {
+                                *about = true;
+                                ui.close_menu();
+                            }
+                        });
                         ui.separator();
                         if ui.button("Exit").clicked() {
                             ctx.send_viewport_cmd(Cmd::Close);
@@ -859,11 +869,12 @@ mod title_bar_tests {
         about: bool,
         theme: Theme,
         time: f64,
+        url: Option<String>, // opened in the browser
     }
 
     impl Window {
         fn new() -> Self {
-            let mut w = Window { ctx: egui::Context::default(), about: false, theme: Theme::Scopsy, time: 0.0 };
+            let mut w = Window { url: None, ctx: egui::Context::default(), about: false, theme: Theme::Scopsy, time: 0.0 };
             w.frame(vec![]);
             w
         }
@@ -881,6 +892,9 @@ mod title_bar_tests {
                 title_bar(ctx, theme, about);
                 resize_edges(ctx);
             });
+            if let Some(open) = out.platform_output.open_url {
+                self.url = Some(open.url);
+            }
             out.viewport_output.into_values().flat_map(|v| v.commands).collect()
         }
 
@@ -908,11 +922,17 @@ mod title_bar_tests {
     }
 
     #[test]
-    fn menu_opens_about_and_exits() {
+    fn menu_opens_help_and_exits() {
         let mut w = Window::new();
         w.click(pos2(21.0, 19.0));
-        assert_eq!(w.click(pos2(40.0, 75.0)), []);
-        assert!(w.about);
+        w.click(pos2(40.0, 75.0));
+        assert_eq!(w.click(pos2(180.0, 75.0)), []);
+        assert!(w.about && w.url.is_none());
+        w.about = false;
+        w.click(pos2(21.0, 19.0));
+        w.click(pos2(40.0, 75.0));
+        w.click(pos2(180.0, 96.0));
+        assert!(!w.about && w.url.as_deref() == Some(PROJECT_URL));
         w.click(pos2(21.0, 19.0));
         assert_eq!(w.click(pos2(40.0, 105.0)), [Cmd::Close]);
     }
@@ -1109,7 +1129,7 @@ fn about_dialog(ctx: &egui::Context, open: &mut bool) {
                 ui.add_space(8.0);
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label("Author: Kevin Umbach");
-                ui.hyperlink_to("https://github.com/kumbach/fitsy", "https://github.com/kumbach/fitsy");
+                ui.hyperlink_to(PROJECT_URL, PROJECT_URL);
                 ui.add_space(10.0);
                 close = ui.button("Close").clicked();
             });
@@ -1250,6 +1270,14 @@ mod status_bar_tests {
             }
         }
     }
+}
+
+/// Square "stop" button beside the thumbnail progress.
+fn stop_icon(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let color = if resp.hovered() { DANGER } else { Color32::from_gray(200) };
+    ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::vec2(11.0, 11.0)), 1.5, color);
+    resp.on_hover_text("Stop loading thumbnails")
 }
 
 /// Small circular-arrow "refresh" icon button, drawn with the painter (no font glyph needed).
@@ -1630,6 +1658,8 @@ struct App {
     dialog: Option<MessageDialog>,
     adding: Option<browse::AddFavorite>, // the "Add favorite" dialog
     import: Option<import::Import>, // the "Import folder" dialog
+    moving: Option<move_to::MoveTo>, // the "Move to folder" dialog
+    move_to: Option<move_to::Place>, // where it was browsing last time
     import_from: Option<PathBuf>,   // where it was browsing last time
     theme: Theme,
     tint_filter: SharedTintFilter,
@@ -1678,6 +1708,7 @@ struct App {
     thumb_failed: HashSet<PathBuf>,
     thumb_gen: Arc<AtomicU64>,
     thumbs_started: bool,
+    thumbs_stopped: bool, // by the user
     thumb_worker: Option<std::thread::JoinHandle<()>>,
     scroll_thumb: bool,
     thumb_off: f32,
@@ -1701,6 +1732,8 @@ impl App {
             dialog: None,
             import: None,
             adding: None,
+            moving: None,
+            move_to: None,
             import_from: None,
             theme: Theme::default(),
             tint_filter: Default::default(),
@@ -1749,6 +1782,7 @@ impl App {
             thumb_failed: HashSet::new(),
             thumb_gen: Arc::new(AtomicU64::new(0)),
             thumbs_started: false,
+            thumbs_stopped: false,
             thumb_worker: None,
             scroll_thumb: false,
             thumb_off: 0.0,
@@ -1800,6 +1834,7 @@ impl App {
         self.file_sizes.clear();
         self.exposures.clear();
         self.thumbs_started = false;
+        self.thumbs_stopped = false;
         self.tex = None;
         self.cards.clear();
         self.reset_view();
@@ -1952,7 +1987,7 @@ impl App {
     /// A previous worker is cancelled via the generation counter and finished off
     /// before the new one starts, so old and new folders never load at the same time.
     fn start_thumbs(&mut self, ctx: &egui::Context) {
-        if self.thumbs_started {
+        if self.thumbs_started || self.thumbs_stopped {
             return;
         }
         self.thumbs_started = true;
@@ -2016,6 +2051,13 @@ impl App {
                 }
             });
         }));
+    }
+
+    /// Stop loading thumbnails, until the folder is refreshed or another one is opened.
+    fn stop_thumbs(&mut self) {
+        self.thumb_gen.fetch_add(1, Ordering::SeqCst); // cancels the worker
+        self.thumbs_started = false;
+        self.thumbs_stopped = true;
     }
 
     /// File path, navigation and selection above the full image.
@@ -2087,9 +2129,13 @@ impl App {
                     if ui.add_enabled(n > 0, egui::Button::new(text).small()).clicked() {
                         *recycle = true;
                     }
+                    if ui.add_enabled(n > 0, egui::Button::new(format!("Move {n} to folder…")).small()).clicked() {
+                        self.ask_move_to(ctx);
+                    }
                 });
             });
         if refresh {
+            self.thumbs_stopped = false;
             self.refresh_files(ctx);
         }
     }
@@ -2557,8 +2603,9 @@ impl App {
         }
     }
 
+    /// Is an import or a move of files going on?
     fn importing(&self) -> bool {
-        self.import.as_ref().is_some_and(|i| i.running())
+        self.import.as_ref().is_some_and(|i| i.running()) || self.moving.as_ref().is_some_and(|m| m.running())
     }
 
     /// Ask before moving a whole folder to the Windows Recycle Bin.
@@ -2710,14 +2757,43 @@ impl App {
         }
     }
 
+    /// The checked files, in the order of the thumbnails.
+    fn selected_files(&self) -> Vec<PathBuf> {
+        self.files.iter().filter(|p| self.selected.contains(*p)).cloned().collect()
+    }
+
+    /// Ask for a folder to move the checked files to.
+    fn ask_move_to(&mut self, ctx: &egui::Context) {
+        let files = self.selected_files();
+        if !files.is_empty() {
+            // where it was last time, if files can be moved there from here; or next to this folder
+            let dir = self.dir.clone().unwrap_or_default();
+            let usable = |p: &move_to::Place| norm(&p.1) != norm(&dir) && move_to::same_drive(&dir, &p.1);
+            let near = || dir.parent().map(|d| (Some(d.to_path_buf()), d.to_path_buf()));
+            let start = self.move_to.clone().filter(usable).or_else(near);
+            self.moving = Some(move_to::MoveTo::new(files, start, ctx));
+        }
+    }
+
+    fn close_move_to(&mut self, dest: Option<PathBuf>, ctx: &egui::Context) {
+        if let Some(moving) = self.moving.take() {
+            self.move_to = moving.place(dest);
+        }
+        ctx.request_repaint(); // without the backdrop, or it would swallow the next click
+    }
+
+    fn finish_move_to(&mut self, moved: move_to::Moved, ctx: &egui::Context) {
+        self.close_move_to(Some(moved.dest.clone()), ctx);
+        self.drop_moved_files(ctx);
+        if let Some(message) = moved.message() {
+            self.show_error("Move to folder", message);
+        }
+        self.count_files(moved.dest, ctx);
+    }
+
     /// Ask before moving the checked files to the "rejects" folder.
     fn ask_reject_selected(&mut self) {
-        let paths: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|p| self.selected.contains(*p))
-            .cloned()
-            .collect();
+        let paths = self.selected_files();
         if paths.is_empty() {
             return;
         }
@@ -2738,7 +2814,14 @@ impl App {
             self.show_in_tree(&rejects, !existed, ctx);
             self.count_files(rejects, ctx);
         }
+        if let Err(e) = result {
+            self.show_error("Move failed", format!("Some files could not be moved:\n{e}"));
+        }
+        self.drop_moved_files(ctx);
+    }
 
+    /// Forget the files that are no longer in the open folder.
+    fn drop_moved_files(&mut self, ctx: &egui::Context) {
         let cur = self.sel.map(|i| self.files[i].clone());
         let old = self.sel.unwrap_or(0);
         // keep whatever is still on disk (robust even if some deletes failed)
@@ -2747,10 +2830,6 @@ impl App {
         self.selected.retain(|p| p.exists());
         self.thumbs.retain(|p, _| p.exists());
         self.thumbs_started = false; // the worker's list no longer matches
-
-        if let Err(e) = result {
-            self.show_error("Move failed", format!("Some files could not be moved:\n{e}"));
-        }
 
         let new_sel = cur
             .as_ref()
@@ -2919,7 +2998,12 @@ impl eframe::App for App {
 
         let mut dialog_events = vec![];
         // while a dialog is open, Esc closes it, Enter confirms it and the other shortcuts are off
-        if self.dialog.is_some() || self.adding.is_some() || self.import.is_some() || self.show_about {
+        if self.dialog.is_some()
+            || self.adding.is_some()
+            || self.moving.is_some()
+            || self.import.is_some()
+            || self.show_about
+        {
             let pressed = |k: Key| {
                 ctx.input(|i| {
                     i.events.iter().any(
@@ -2936,6 +3020,10 @@ impl eframe::App for App {
                 if esc {
                     self.adding = None;
                     ctx.request_repaint();
+                }
+            } else if let Some(moving) = &self.moving {
+                if esc && !moving.running() {
+                    self.close_move_to(None, ctx);
                 }
             } else if let Some(import) = &mut self.import {
                 if esc && import.escape() {
@@ -3069,6 +3157,15 @@ impl eframe::App for App {
                     self.select_favorite(dir, ctx);
                 }
                 ctx.request_repaint(); // without the backdrop, or it would swallow the next click
+            }
+        } else if let Some(moving) = &mut self.moving {
+            match moving.show(ctx) {
+                Some(move_to::Outcome::Close) => {
+                    self.close_move_to(None, ctx);
+                    self.drop_moved_files(ctx);
+                }
+                Some(move_to::Outcome::Finished(moved)) => self.finish_move_to(moved, ctx),
+                None => {}
             }
         } else if let Some(import) = &mut self.import {
             match import.show(ctx) {
@@ -3304,14 +3401,18 @@ impl eframe::App for App {
                         ui.spacing_mut().slider_width = 220.0;
                         ui.add(egui::Slider::new(&mut self.thumb_size, 150.0..=THUMB as f32).show_value(false));
                         // thumbnail loading progress: hidden once everything is loaded
-                        if total > 0 && done < total {
+                        if done < total && self.thumbs_stopped {
+                            ui.add_space(16.0);
+                            ui.weak(format!("Loading stopped: {done} of {total} thumbnails"))
+                                .on_hover_text("Click the refresh icon above the thumbnails to load the rest");
+                        } else if done < total {
                             ui.add_space(16.0);
                             // light track + dark text, readable over the filled and unfilled parts
                             ui.scope(|ui| {
                                 ui.visuals_mut().extreme_bg_color = Color32::from_gray(215);
                                 ui.add(
                                     egui::ProgressBar::new(done as f32 / total as f32)
-                                        .desired_width(ui.available_width())
+                                        .desired_width(ui.available_width() - 26.0) // room for the stop icon
                                         .fill(Color32::from_rgb(110, 190, 255))
                                         .text(
                                             egui::RichText::new(format!("Thumbnails {done} / {total}"))
@@ -3319,6 +3420,9 @@ impl eframe::App for App {
                                         ),
                                 );
                             });
+                            if stop_icon(ui).clicked() {
+                                self.stop_thumbs();
+                            }
                         }
                     });
                 });
@@ -3491,6 +3595,28 @@ mod scan_tests {
 mod load_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn stopped_thumbnails_stay_stopped_until_another_folder() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        app.files = (0..500).map(|i| PathBuf::from(format!("missing {i}.fit"))).collect();
+        app.start_thumbs(&ctx);
+        assert!(app.thumb_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        app.stop_thumbs();
+        let worker = app.thumb_worker.take().unwrap();
+        while !worker.is_finished() {
+            while app.thumb_rx.try_recv().is_ok() {} // it may be waiting to hand over a result
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.start_thumbs(&ctx);
+        assert!(app.thumb_worker.is_none());
+
+        app.reset_files();
+        app.files = vec![PathBuf::from("missing.fit")];
+        app.start_thumbs(&ctx);
+        assert!(app.thumb_worker.is_some());
+    }
 
     #[test]
     fn loads_only_the_latest_image() {

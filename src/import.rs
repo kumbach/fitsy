@@ -9,12 +9,12 @@ use std::sync::Arc;
 /// Shared between the import thread and the dialog.
 #[derive(Default)]
 pub struct Progress {
-    files: AtomicU64,
-    files_done: AtomicU64,
+    pub files: AtomicU64,
+    pub files_done: AtomicU64,
     bytes: AtomicU64,
     bytes_done: AtomicU64,
     removing: AtomicBool, // everything is copied, the original is being removed
-    cancel: AtomicBool,
+    pub cancel: AtomicBool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,7 +87,7 @@ fn import_folder(source: &Path, dest: &Path, moving: bool, progress: &Progress) 
     copy_folder(source, target, moving, merged, progress)
 }
 
-fn is_other_drive(e: &std::io::Error) -> bool {
+pub fn is_other_drive(e: &std::io::Error) -> bool {
     // ERROR_NOT_SAME_DEVICE / EXDEV
     e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
 }
@@ -468,7 +468,6 @@ impl Import {
 }
 
 fn show_progress(ui: &mut egui::Ui, job: &Job) {
-    let get = |n: &AtomicU64| n.load(Ordering::SeqCst);
     let p = &job.progress;
     let removing = p.removing.load(Ordering::SeqCst);
     let cancelling = p.cancel.load(Ordering::SeqCst) && !removing;
@@ -480,7 +479,15 @@ fn show_progress(ui: &mut egui::Ui, job: &Job) {
     };
     ui.label(egui::RichText::new(format!("{what} \"{}\"…", job.name)).color(PANEL_TEXT));
     ui.add_space(8.0);
-    let done = get(&p.bytes_done) as f32 / get(&p.bytes).max(1) as f32;
+    progress_bar(ui, p);
+}
+
+/// How far it is, with a Cancel button. Measured in bytes, or in files if the bytes aren't known.
+pub fn progress_bar(ui: &mut egui::Ui, p: &Progress) {
+    let get = |n: &AtomicU64| n.load(Ordering::SeqCst);
+    let (done, all) = if get(&p.bytes) > 0 { (&p.bytes_done, &p.bytes) } else { (&p.files_done, &p.files) };
+    let done = get(done) as f32 / get(all).max(1) as f32;
+    let busy = p.cancel.load(Ordering::SeqCst) || p.removing.load(Ordering::SeqCst);
     ui.add(egui::ProgressBar::new(done).desired_width(ui.available_width()).fill(ACCENT));
     ui.add_space(4.0);
     ui.weak(format!("{} of {} files", get(&p.files_done), get(&p.files)));
@@ -488,7 +495,7 @@ fn show_progress(ui: &mut egui::Ui, job: &Job) {
     let row = egui::vec2(ui.available_width(), 24.0);
     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let cancel = egui::Button::new("Cancel").min_size(egui::vec2(76.0, 24.0));
-        if ui.add_enabled(!cancelling && !removing, cancel).clicked() {
+        if ui.add_enabled(!busy, cancel).clicked() {
             p.cancel.store(true, Ordering::SeqCst);
         }
     });

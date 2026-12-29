@@ -9,6 +9,8 @@ pub struct Browser {
     at: Option<PathBuf>, // folder whose sub-folders are listed; None = the drives
     path: String,        // the chosen folder, can be typed too
     chosen: bool,        // by the user, so not just where the dialog opened
+    preselect: Option<PathBuf>, // to be chosen once the first folder is listed
+    reveal: bool,               // scroll to the chosen folder
     folders: Vec<PathBuf>,
     listing: bool, // new folders are on their way
     listing_gen: u64,
@@ -32,6 +34,8 @@ impl Browser {
             at: None,
             path: String::new(),
             chosen: false,
+            preselect: None,
+            reveal: false,
             folders: vec![],
             listing: false,
             listing_gen: 0,
@@ -41,6 +45,11 @@ impl Browser {
         };
         browser.browse(start, ctx);
         browser
+    }
+
+    /// Lists `at`, with a folder that counts as chosen already.
+    pub fn with_choice(at: Option<PathBuf>, choice: PathBuf, ctx: &egui::Context) -> Self {
+        Browser { preselect: Some(choice), chosen: true, ..Browser::new(at, ctx) }
     }
 
     /// The folder being browsed, to start there next time.
@@ -79,13 +88,18 @@ impl Browser {
             self.listing = false;
             match folders {
                 Ok(folders) => {
-                    self.path = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+                    let choice = self.preselect.take();
+                    self.reveal = choice.is_some();
+                    self.path = choice.as_ref().or(dir.as_ref()).map(|d| d.display().to_string()).unwrap_or_default();
                     self.at = dir;
                     self.folders = folders;
                     self.error = None;
                 }
                 // the folder of last time is gone: start with the drives
-                Err(_) if gen == 1 => self.browse(None, ctx),
+                Err(_) if gen == 1 => {
+                    self.preselect = None;
+                    self.browse(None, ctx);
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -121,7 +135,11 @@ impl Browser {
                     }
                     let chosen = norm(&typed_path(&self.path));
                     for folder in &self.folders {
-                        let r = ui.selectable_label(norm(folder) == chosen, folder_label(folder));
+                        let is_chosen = norm(folder) == chosen;
+                        let r = ui.selectable_label(is_chosen, folder_label(folder));
+                        if is_chosen && std::mem::take(&mut self.reveal) {
+                            r.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if r.double_clicked() {
                             go = Some(Some(folder.clone()));
                         } else if r.clicked() {
@@ -143,6 +161,38 @@ impl Browser {
             self.browse(dir, ui.ctx());
         }
     }
+}
+
+/// Modal window. False if the user closed it.
+pub fn dialog_window(ctx: &egui::Context, title: &str, contents: impl FnOnce(&mut egui::Ui)) -> bool {
+    dialog_backdrop(ctx);
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new((title, "dialog")))
+        .order(egui::Order::Foreground) // above the backdrop
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.add_space(6.0);
+            contents(ui);
+        });
+    open
+}
+
+/// Buttons below the browser: Some(true) for the one named `ok`, Some(false) for Cancel.
+pub fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enabled: bool) -> Option<bool> {
+    ui.add_space(10.0);
+    let row = egui::vec2(ui.available_width(), 24.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let button = |text| egui::Button::new(text).min_size(egui::vec2(76.0, 24.0));
+        let cancel = ui.add(button("Cancel")).clicked();
+        let ok = ui.add_enabled(enabled, button(ok)).clicked();
+        (ok || cancel).then_some(ok)
+    })
+    .inner
 }
 
 /// Modal dialog to choose a folder for the favorites.
@@ -170,40 +220,22 @@ impl AddFavorite {
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Choice> {
         self.browser.receive(ctx);
-        dialog_backdrop(ctx);
-        let mut open = true;
         let mut choice = None;
-        egui::Window::new("Add favorite")
-            .id(egui::Id::new("add_favorite_dialog"))
-            .order(egui::Order::Foreground) // above the backdrop
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                ui.add_space(6.0);
-                let folder = self.browser.chosen();
-                let what = match &folder {
-                    Some(f) => format!("Add \"{}\" to the favorites", folder_label(f)),
-                    None => "Choose a folder to add to the favorites".into(),
-                };
-                ui.label(egui::RichText::new(what).color(PANEL_TEXT));
-                ui.add_space(6.0);
-                self.browser.show(ui);
-                ui.add_space(10.0);
-                let row = egui::vec2(ui.available_width(), 24.0);
-                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = |text| egui::Button::new(text).min_size(egui::vec2(76.0, 24.0));
-                    if ui.add(button("Cancel")).clicked() {
-                        choice = Some(Choice::Close);
-                    }
-                    let add = ui.add_enabled(folder.is_some(), button("Add"));
-                    if let Some(folder) = folder.filter(|_| add.clicked()) {
-                        choice = self.add(folder);
-                    }
-                });
-            });
+        let open = dialog_window(ctx, "Add favorite", |ui| {
+            let folder = self.browser.chosen();
+            let what = match &folder {
+                Some(f) => format!("Add \"{}\" to the favorites", folder_label(f)),
+                None => "Choose a folder to add to the favorites".into(),
+            };
+            ui.label(egui::RichText::new(what).color(PANEL_TEXT));
+            ui.add_space(6.0);
+            self.browser.show(ui);
+            choice = match dialog_buttons(ui, "Add", folder.is_some()) {
+                Some(true) => self.add(folder.unwrap_or_default()),
+                Some(false) => Some(Choice::Close),
+                None => None,
+            };
+        });
         if !open {
             choice = Some(Choice::Close);
         }
