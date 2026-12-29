@@ -397,13 +397,35 @@ fn exe_dir_file(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// favorites.txt lives next to the executable (one folder path per line).
+/// A file in the user's `AppData\Local\Fitsy` (next to the executable if there is no such place).
+fn config_file(name: &str) -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|d| d.is_absolute()) {
+        Some(local) => local.join("Fitsy").join(name),
+        None => exe_dir_file(name),
+    }
+}
+
+/// Up to version 0.3 the files were next to the executable: start with a copy of the old file.
+fn adopt_old_file(old: &Path, new: &Path) -> std::io::Result<()> {
+    if let Some(dir) = new.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if !new.exists() && old.is_file() {
+        std::fs::copy(old, new)?;
+    }
+    Ok(())
+}
+
+/// One folder path per line.
 fn favorites_path() -> PathBuf {
-    exe_dir_file("favorites.txt")
+    config_file("favorites.txt")
 }
 
 fn load_favorites() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
+    if cfg!(test) {
+        return v; // tests must not depend on the user's favorites
+    }
     if let Ok(text) = std::fs::read_to_string(favorites_path()) {
         for line in text.lines() {
             let line = line.trim();
@@ -3355,6 +3377,30 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn old_file_is_copied_once() {
+        let base = std::env::temp_dir().join(format!("fitsy_config_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (old, new) = (base.join("favorites.txt"), base.join("Fitsy").join("favorites.txt"));
+        adopt_old_file(&old, &new).unwrap(); // nothing to copy, but the folder is there
+        assert!(new.parent().unwrap().is_dir() && !new.exists());
+
+        std::fs::write(&old, "one").unwrap();
+        adopt_old_file(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
+
+        std::fs::write(&new, "").unwrap(); // all favorites removed: they must not come back
+        adopt_old_file(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "");
+        assert!(old.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tree_root_tests {
     use super::*;
@@ -3639,14 +3685,17 @@ mod icon_tests {
 }
 
 fn main() -> eframe::Result<()> {
+    for name in ["favorites.txt", "settings.cfg"] {
+        let _ = adopt_old_file(&exe_dir_file(name), &config_file(name));
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 850.0])
             .with_min_inner_size([800.0, 500.0])
             .with_decorations(false) // see title_bar()
             .with_icon(app_icon()),
-        // window position, panel sizes and last folder: settings.cfg next to the exe
-        persistence_path: Some(exe_dir_file("settings.cfg")),
+        // window position, panel sizes and last folder
+        persistence_path: Some(config_file("settings.cfg")),
         ..Default::default()
     };
     eframe::run_native(
