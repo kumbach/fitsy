@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 
 mod browse;
 mod import;
+mod settings;
 
 // ───────────────────────── FITS parsing ─────────────────────────
 
@@ -130,6 +131,7 @@ fn debayer(
     ow: usize,
     oh: usize,
     step: usize,
+    min_len: usize, // of the parts done by different threads
 ) -> Vec<Vec<f32>> {
     let ch: Vec<usize> = pat
         .iter()
@@ -143,6 +145,7 @@ fn debayer(
         .map(|k| {
             (0..ow * oh)
                 .into_par_iter()
+                .with_min_len(min_len)
                 .map(|i| {
                     let (x, y) = ((i % ow) * step, (i / ow) * step);
                     let (mut acc, mut n) = (0.0f32, 0.0f32);
@@ -161,11 +164,12 @@ fn debayer(
         .collect()
 }
 
-fn process(b: &[u8]) -> Result<Loaded, String> {
-    process_with(b, 0, &|| false)
-}
+/// Stack of the threads that process images. One that waits for a part of its image may do parts of
+/// other images meanwhile, nested in each other; the usual 2 MB have been too little for that.
+const WORKER_STACK: usize = 8 << 20;
 
 /// `target` = 0 for full resolution, otherwise the approximate max thumbnail dimension.
+/// Only full images are divided between threads: many thumbnails are made at the same time anyway.
 fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Loaded, String> {
     let (cards, start) = parse_header(b)?;
     let get = |k: &str| cards.iter().find(|c| c.key == k).map(|c| c.value.as_str());
@@ -204,11 +208,12 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
         v * bs + bz
     };
 
+    let min_len = if target == 0 { 1 } else { usize::MAX };
     let scale = match bitpix {
         8 => 255.0,
         16 => 65535.0,
         _ => {
-            let m = (0..n).into_par_iter().map(value).reduce(|| f32::MIN, f32::max);
+            let m = (0..n).into_par_iter().with_min_len(min_len).map(value).reduce(|| f32::MIN, f32::max);
             if m <= 1.0 { 1.0 } else { m }
         }
     };
@@ -224,6 +229,7 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
         let plane = k * w * h;
         (0..pw * ph)
             .into_par_iter()
+            .with_min_len(min_len)
             .map(|i| value(plane + (i / pw * step) * w + (i % pw) * step))
             .collect()
     };
@@ -231,21 +237,21 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
         ((0..3).map(sample).collect(), "RGB".to_string())
     } else if let Some(pat) = &bayer {
         (
-            debayer(value, w, pat.as_bytes(), pw, ph, step),
+            debayer(value, w, pat.as_bytes(), pw, ph, step, min_len),
             format!("Bayer {pat} (2x2 binned)"),
         )
     } else {
         (vec![sample(0)], "mono".to_string())
     };
 
-    let params: Vec<Stretch> = planes.par_iter().map(|p| Stretch::new(p, scale)).collect();
+    let params: Vec<Stretch> = planes.par_iter().with_min_len(min_len).map(|p| Stretch::new(p, scale)).collect();
     let flip = get("ROWORDER").map(|s| !s.contains("TOP")).unwrap_or(true);
 
     if cancel() {
         return Err("cancelled".into());
     }
     let mut pixels = vec![Color32::BLACK; pw * ph];
-    pixels.par_chunks_mut(pw).enumerate().for_each(|(oy, row)| {
+    pixels.par_chunks_mut(pw).with_min_len(min_len).enumerate().for_each(|(oy, row)| {
         let sy = if flip { ph - 1 - oy } else { oy };
         for (x, px) in row.iter_mut().enumerate() {
             let i = sy * pw + x;
@@ -262,6 +268,21 @@ fn process_with(b: &[u8], target: usize, cancel: &(dyn Fn() -> bool + Sync)) -> 
         image: egui::ColorImage { size: [pw, ph], pixels },
         info: format!("{w}x{h}  BITPIX {bitpix}  {mode}"),
     })
+}
+
+/// Load a full image once it is its `turn`. None if it is `outdated` by then, because the user has
+/// gone on to another one: scrolling fast must not leave a pile of images to load.
+fn load_if_wanted(
+    path: &Path,
+    turn: &std::sync::Mutex<()>,
+    outdated: &(dyn Fn() -> bool + Sync),
+) -> Option<Result<Loaded, String>> {
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner()); // even if a broken file caused a panic
+    if outdated() {
+        return None;
+    }
+    let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| process_with(&b, 0, outdated));
+    Some(result).filter(|_| !outdated())
 }
 
 // ───────────────────────── UI ─────────────────────────
@@ -375,18 +396,46 @@ fn count_fits(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// All .fit / .fits files directly inside `dir`, sorted by path.
+/// Year, month, day, hour, minute, second in local time.
+type DateTime = [u16; 6];
+
+fn local_time(time: std::time::SystemTime) -> Option<DateTime> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Time::*};
+        const UNIX_EPOCH: u64 = 116_444_736_000_000_000; // in 100 ns since 1601
+        let ticks = UNIX_EPOCH + (time.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() / 100) as u64;
+        let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        unsafe {
+            let (mut utc, mut t) = (std::mem::zeroed(), std::mem::zeroed());
+            let ok = FileTimeToSystemTime(&file_time, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut t) != 0;
+            ok.then_some([t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond])
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = time;
+        None
+    }
+}
+
+/// All .fit / .fits files directly inside `dir`, oldest first. The time is the one in the file name,
+/// or else when the file was last changed (reading every header would be slow on a hard disk).
 fn scan_dir(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<(Option<DateTime>, PathBuf)> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| is_fit_name(p))
+                .filter(|e| is_fit_name(&e.path()))
+                .map(|e| {
+                    let changed = || local_time(e.metadata().ok()?.modified().ok()?);
+                    (capture_time(&e.file_name().to_string_lossy()).or_else(changed), e.path())
+                })
                 .collect()
         })
         .unwrap_or_default();
     files.sort();
-    files
+    files.into_iter().map(|f| f.1).collect()
 }
 
 /// A file next to the executable (falls back to the working directory).
@@ -414,27 +463,6 @@ fn adopt_old_file(old: &Path, new: &Path) -> std::io::Result<()> {
         std::fs::copy(old, new)?;
     }
     Ok(())
-}
-
-/// One folder path per line.
-fn favorites_path() -> PathBuf {
-    config_file("favorites.txt")
-}
-
-fn load_favorites() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = Vec::new();
-    if cfg!(test) {
-        return v; // tests must not depend on the user's favorites
-    }
-    if let Ok(text) = std::fs::read_to_string(favorites_path()) {
-        for line in text.lines() {
-            let line = line.trim();
-            if !line.is_empty() && !v.iter().any(|p| norm(p) == norm(Path::new(line))) {
-                v.push(PathBuf::from(line));
-            }
-        }
-    }
-    v
 }
 
 fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -985,6 +1013,15 @@ struct MessageDialog {
     action: Option<DialogAction>, // None: just a message with an OK button
 }
 
+/// Buttons for something that deserves a second look: white on red.
+fn red_buttons(ui: &mut egui::Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    for (style, red) in [(&mut w.inactive, 185), (&mut w.hovered, 215), (&mut w.active, 150)] {
+        style.weak_bg_fill = Color32::from_rgb(red, red / 5, red / 5);
+        style.fg_stroke.color = Color32::WHITE;
+    }
+}
+
 /// Show a modal message. Returns true / false once it is confirmed / dismissed with the mouse.
 fn message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Option<bool> {
     dialog_backdrop(ctx);
@@ -1034,9 +1071,14 @@ fn message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Option<boo
                     if button(ui, "Cancel") {
                         answer = Some(false);
                     }
-                    if button(ui, action.button()) {
-                        answer = Some(true);
-                    }
+                    ui.scope(|ui| {
+                        if matches!(action, DialogAction::RecycleFolder(_)) {
+                            red_buttons(ui);
+                        }
+                        if button(ui, action.button()) {
+                            answer = Some(true);
+                        }
+                    });
                 } else if button(ui, "OK") {
                     answer = Some(false);
                 }
@@ -1461,10 +1503,8 @@ const GRID_MARGIN: f32 = 5.0; // left of the first column
 const ACCENT: Color32 = Color32::from_rgb(60, 130, 235); // border of checked thumbnails
 const DANGER: Color32 = Color32::from_rgb(255, 110, 110);
 
-/// Capture time from a `YYYYMMDD-HHMMSS` stamp in the file name, e.g. "20 Dec 01:02:48".
-fn capture_label(name: &str) -> Option<String> {
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/// Capture time from a `YYYYMMDD-HHMMSS` stamp in the file name.
+fn capture_time(name: &str) -> Option<DateTime> {
     name.as_bytes().windows(15).find_map(|w| {
         let is_stamp = w.iter().enumerate().all(|(i, c)| {
             if i == 8 { matches!(c, b'-' | b'_' | b'T') } else { c.is_ascii_digit() }
@@ -1472,13 +1512,21 @@ fn capture_label(name: &str) -> Option<String> {
         if !is_stamp {
             return None;
         }
-        let num = |i: usize| ((w[i] - b'0') * 10 + (w[i + 1] - b'0')) as usize;
+        let num = |i: usize| ((w[i] - b'0') * 10 + (w[i + 1] - b'0')) as u16;
         let (mon, day, h, m, sec) = (num(4), num(6), num(9), num(11), num(13));
         if !(1..=12).contains(&mon) || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 59 {
             return None;
         }
-        Some(format!("{day} {} {h:02}:{m:02}:{sec:02}", MONTHS[mon - 1]))
+        Some([num(0) * 100 + num(2), mon, day, h, m, sec])
     })
+}
+
+/// Capture time for the caption of a thumbnail, e.g. "20 Dec 01:02:48".
+fn capture_label(name: &str) -> Option<String> {
+    const MONTHS: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let [_, mon, day, h, m, sec] = capture_time(name)?;
+    Some(format!("{day} {} {h:02}:{m:02}:{sec:02}", MONTHS[mon as usize - 1]))
 }
 
 /// Exposure time from the FITS header, e.g. "60s" or "0.5s".
@@ -1594,11 +1642,15 @@ struct App {
     tex: Option<egui::TextureHandle>,
     cards: Vec<Card>,
     status: String,
-    generation: u64,
+    generation: Arc<AtomicU64>, // identifies the image to show; older ones needn't be loaded
+    load_turn: Arc<Mutex<()>>,  // held while loading an image, so there is only one at a time
     loading: bool,
     zoom: f32,        // 1.0 = fit to window
     offset: egui::Vec2, // pan offset in screen pixels
     scale_pct: f32,   // actual on-screen scale, for display
+    settings: settings::Settings,         // as they were saved last
+    settings_path: Option<PathBuf>,       // None = don't save them
+    settings_time: std::time::Instant,    // when they were saved
     favorites: Vec<PathBuf>,
     tree_root: Option<PathBuf>, // the favorite shown in the folder tree
     restore_req: Option<Vec<PathBuf>>, // files to move from a rejects folder back to its parent
@@ -1661,12 +1713,16 @@ impl App {
             tex: None,
             cards: vec![],
             status: String::new(),
-            generation: 0,
+            generation: Default::default(),
+            load_turn: Default::default(),
             loading: false,
             zoom: 1.0,
             offset: egui::Vec2::ZERO,
             scale_pct: 100.0,
-            favorites: load_favorites(),
+            settings: Default::default(),
+            settings_path: None,
+            settings_time: std::time::Instant::now(),
+            favorites: vec![],
             tree_root: None,
             restore_req: None,
             children: HashMap::new(),
@@ -1717,7 +1773,7 @@ impl App {
             let _ = tx.send((gen, scan_dir(&path)));
             ctx.request_repaint();
         });
-        self.generation += 1; // ignore an image of the previous folder that is still loading
+        self.generation.fetch_add(1, Ordering::SeqCst); // ignore an image of the previous folder that is still loading
         self.loading = true;
         // show it in the tree if it belongs to a favorite, preferably the current one
         let in_tree = self.tree_root.as_deref().is_some_and(|root| contains(root, &dir));
@@ -1832,15 +1888,15 @@ impl App {
         self.sel = Some(i);
         self.scroll_thumb = true; // keep the selected file in view in the thumbnail grid
         ctx.request_repaint();
-        self.generation += 1;
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.loading = true;
-        let (gen, path, tx, ctx) = (self.generation, self.files[i].clone(), self.tx.clone(), ctx.clone());
+        let (latest, turn) = (self.generation.clone(), self.load_turn.clone());
+        let (path, tx, ctx) = (self.files[i].clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let r = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| process(&b));
-            let _ = tx.send((gen, r));
-            ctx.request_repaint();
+            if let Some(r) = load_if_wanted(&path, &turn, &|| latest.load(Ordering::SeqCst) != gen) {
+                let _ = tx.send((gen, r));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1927,6 +1983,7 @@ impl App {
                 .max(1);
             let Ok(pool) = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
+                .stack_size(WORKER_STACK)
                 .start_handler(|_| lower_thread_priority())
                 .build()
             else {
@@ -2252,25 +2309,9 @@ impl App {
         }
     }
 
-    fn save_favorites(&mut self) {
-        if cfg!(test) {
-            return; // tests must not leave a favorites file behind
-        }
-        let text = self
-            .favorites
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Err(e) = std::fs::write(favorites_path(), text) {
-            self.status = format!("Could not save favorites.txt: {e}");
-        }
-    }
-
     fn add_favorite(&mut self, p: PathBuf) {
         if !self.favorites.iter().any(|f| norm(f) == norm(&p)) {
             self.favorites.push(p);
-            self.save_favorites();
             self.check_tree_root();
         }
     }
@@ -2278,7 +2319,6 @@ impl App {
     fn remove_favorite(&mut self, p: &Path) {
         let np = norm(p);
         self.favorites.retain(|f| norm(f) != np);
-        self.save_favorites();
         self.check_tree_root();
     }
 
@@ -2441,7 +2481,6 @@ impl App {
                 *f = p;
             }
         }
-        self.save_favorites();
         if let Some(root) = self.tree_root.as_deref().and_then(moved) {
             self.tree_root = Some(root);
         }
@@ -2494,7 +2533,6 @@ impl App {
             // both may have been favorites
             let mut seen = HashSet::new();
             self.favorites.retain(|f| seen.insert(norm(f)));
-            self.save_favorites();
             // list and count again what is known of the target
             let mut known: Vec<PathBuf> =
                 self.children.keys().filter(|k| contains(&done.target, k)).cloned().collect();
@@ -2553,7 +2591,6 @@ impl App {
         let before = self.favorites.len();
         self.favorites.retain(|f| !inside(f.as_path()));
         if self.favorites.len() != before {
-            self.save_favorites();
             self.check_tree_root();
         }
         // if we were looking at the deleted folder, go up to its parent, or to another favorite
@@ -2563,7 +2600,7 @@ impl App {
                 self.set_dir(next, ctx);
             } else {
                 self.scan_gen += 1; // ignore results that are still on their way
-                self.generation += 1;
+                self.generation.fetch_add(1, Ordering::SeqCst);
                 self.loading = false;
                 self.dir = None;
                 self.reset_files();
@@ -2614,12 +2651,6 @@ impl App {
                     }
                 }
                 r.context_menu(|ui| {
-                    if ui.button("Open in File Explorer").clicked() {
-                        if let Err(e) = open_in_file_manager(path) {
-                            self.show_error("Cannot open folder", format!("{}\n{e}", path.display()));
-                        }
-                        ui.close_menu();
-                    }
                     if is_fav {
                         if ui.button("Remove from favorites").clicked() {
                             *fav_req = Some((path.to_path_buf(), false));
@@ -2634,7 +2665,7 @@ impl App {
                         self.ask_new_folder(path.to_path_buf());
                         ui.close_menu();
                     }
-                    if ui.button("Import…").clicked() {
+                    if ui.button("Import Folder…").clicked() {
                         self.import = Some(import::Import::new(path.to_path_buf(), self.import_from.clone(), ui.ctx()));
                         ui.close_menu();
                     }
@@ -2647,6 +2678,13 @@ impl App {
                             self.ask_recycle_folder(path.to_path_buf());
                             ui.close_menu();
                         }
+                    }
+                    ui.separator();
+                    if ui.button("Open in File Explorer").clicked() {
+                        if let Err(e) = open_in_file_manager(path) {
+                            self.show_error("Cannot open folder", format!("{}\n{e}", path.display()));
+                        }
+                        ui.close_menu();
                     }
                 });
             })
@@ -2738,19 +2776,52 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // panel/divider sizes and window size are stored by eframe itself (egui memory);
-        // this adds the last opened folder
-        if let Some(d) = &self.dir {
-            storage.set_string("last_dir", d.to_string_lossy().into_owned());
+impl App {
+    fn current_settings(&self) -> settings::Settings {
+        let mut settings = self.settings.clone(); // window and panels: see read_layout()
+        settings.theme = self.theme;
+        settings.last_folder = self.dir.clone().or(settings.last_folder);
+        settings.favorites = Some(self.favorites.clone());
+        settings.favorite = self.tree_root.clone();
+        settings.import_folder = self.import_from.clone();
+        settings.zoom = Some(self.preview_zoom);
+        settings
+    }
+
+    fn save_settings(&mut self, settings: settings::Settings) {
+        let Some(path) = self.settings_path.as_ref().filter(|_| settings != self.settings) else { return };
+        let mut text = settings.clone();
+        if settings.favorites == self.settings.favorites {
+            // another Fitsy window may have changed them
+            text.favorites = settings::Settings::load(path).ok().and_then(|s| s.favorites).or(text.favorites);
         }
-        storage.set_string("preview_zoom", self.preview_zoom.to_string());
-        storage.set_string("theme", self.theme.name().to_string());
-        let root = self.tree_root.as_deref().map(|r| r.to_string_lossy().into_owned());
-        storage.set_string("favorite", root.unwrap_or_default());
-        let from = self.import_from.as_deref().map(|d| d.to_string_lossy().into_owned());
-        storage.set_string("import_from", from.unwrap_or_default());
+        self.settings_time = std::time::Instant::now();
+        match text.save(path) {
+            Ok(()) => self.settings = settings,
+            Err(e) => self.status = format!("Could not save settings.cfg: {e}"), // tries again
+        }
+    }
+
+    /// Save the settings when something has changed, but not in every frame while a window or
+    /// panel is being resized.
+    fn update_settings(&mut self, ctx: &egui::Context) {
+        const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut settings = self.current_settings();
+        settings.read_layout(ctx);
+        if self.settings_path.is_some() && settings != self.settings {
+            if self.settings_time.elapsed() >= PAUSE || ctx.input(|i| i.viewport().close_requested()) {
+                self.save_settings(settings);
+            } else {
+                ctx.request_repaint_after(PAUSE);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let settings = self.current_settings();
+        self.save_settings(settings);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2782,7 +2853,7 @@ impl eframe::App for App {
 
         // results from the loader thread (ignore stale ones)
         while let Ok((gen, res)) = self.rx.try_recv() {
-            if gen != self.generation {
+            if gen != self.generation.load(Ordering::SeqCst) {
                 continue;
             }
             self.loading = false;
@@ -3023,7 +3094,7 @@ impl eframe::App for App {
         let mut toggled = None;
         egui::SidePanel::left("files")
             .resizable(true)
-            .default_width(320.0)
+            .default_width(self.settings.panel("files", 320.0))
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
@@ -3032,7 +3103,7 @@ impl eframe::App for App {
                 let mut fav_remove: Option<PathBuf> = None;
                 egui::TopBottomPanel::top("favorites")
                     .resizable(true)
-                    .default_height(110.0)
+                    .default_height(self.settings.panel("favorites", 110.0))
                     .min_height(40.0)
                     .show_inside(ui, |ui| {
                         panel_header(ui, "Favorites", |ui| {
@@ -3146,14 +3217,14 @@ impl eframe::App for App {
 
         egui::SidePanel::right("props")
             .resizable(true)
-            .default_width(380.0)
+            .default_width(self.settings.panel("props", 380.0))
             .frame(panel_frame(ctx))
             .show(ctx, |ui| {
                 style_dark_panel(ui);
                 // ── zoom inspector ──
                 egui::TopBottomPanel::top("zoom")
                     .resizable(true)
-                    .default_height(300.0)
+                    .default_height(self.settings.panel("zoom", 300.0))
                     .min_height(120.0)
                     .show_inside(ui, |ui| {
                         panel_header(ui, "Zoom Inspector", |_| {});
@@ -3374,6 +3445,68 @@ impl eframe::App for App {
         }
 
         paint_theme(ctx, self.theme, &self.tint_filter);
+        self.update_settings(ctx);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod scan_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn oldest_first() {
+        let dir = std::env::temp_dir().join(format!("fitsy_scan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(n * 86_400);
+        // days since 1970: 20454 = 2026-01-01, 20800 = 2026-12-13
+        for (name, changed) in [
+            ("Light_A_60.0s_20261220-010000.fit", 20454),
+            ("Light_B_20.0s_20261219-235959.fit", 20900),
+            ("Light_B_60.0s_20251220-230000.fit", 20900),
+            ("stack b.fits", 20800),
+            ("stack a.fits", 20454),
+            ("notes.txt", 20454),
+        ] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(day(changed)).unwrap();
+        }
+        let names: Vec<_> =
+            scan_dir(&dir).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            [
+                "Light_B_60.0s_20251220-230000.fit",
+                "stack a.fits",
+                "stack b.fits",
+                "Light_B_20.0s_20261219-235959.fit",
+                "Light_A_60.0s_20261220-010000.fit",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn loads_only_the_latest_image() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        app.files = (0..50).map(|i| PathBuf::from(format!("missing {i}.fit"))).collect();
+        let turn = app.load_turn.clone();
+        let busy = turn.lock().unwrap(); // another image is being loaded
+        for i in 0..50 {
+            app.select_only(i, &ctx);
+        }
+        assert!(app.rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(busy);
+        let (gen, result) = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(gen == app.generation.load(Ordering::SeqCst) && result.is_err());
+        assert!(app.rx.recv_timeout(Duration::from_millis(300)).is_err()); // nothing else
     }
 }
 
@@ -3385,7 +3518,7 @@ mod config_tests {
     fn old_file_is_copied_once() {
         let base = std::env::temp_dir().join(format!("fitsy_config_{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        let (old, new) = (base.join("favorites.txt"), base.join("Fitsy").join("favorites.txt"));
+        let (old, new) = (base.join("settings.cfg"), base.join("Fitsy").join("settings.cfg"));
         adopt_old_file(&old, &new).unwrap(); // nothing to copy, but the folder is there
         assert!(new.parent().unwrap().is_dir() && !new.exists());
 
@@ -3393,7 +3526,7 @@ mod config_tests {
         adopt_old_file(&old, &new).unwrap();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
 
-        std::fs::write(&new, "").unwrap(); // all favorites removed: they must not come back
+        std::fs::write(&new, "").unwrap(); // what is there already is kept
         adopt_old_file(&old, &new).unwrap();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "");
         assert!(old.exists());
@@ -3685,50 +3818,47 @@ mod icon_tests {
 }
 
 fn main() -> eframe::Result<()> {
-    for name in ["favorites.txt", "settings.cfg"] {
-        let _ = adopt_old_file(&exe_dir_file(name), &config_file(name));
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK).build_global();
+    let path = config_file("settings.cfg");
+    let _ = adopt_old_file(&exe_dir_file("settings.cfg"), &path);
+    let (mut settings, path) = match settings::Settings::load(&path) {
+        Ok(settings) => (settings, Some(path)),
+        // it is there but can't be read: don't overwrite it
+        Err(_) => (Default::default(), None),
+    };
+    if let Some(path) = &path {
+        settings.adopt_favorites(path, &[config_file("favorites.txt"), exe_dir_file("favorites.txt")]);
     }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 850.0])
+        viewport: settings
+            .window()
             .with_min_inner_size([800.0, 500.0])
             .with_decorations(false) // see title_bar()
             .with_icon(app_icon()),
-        // window position, panel sizes and last folder
-        persistence_path: Some(config_file("settings.cfg")),
         ..Default::default()
     };
     eframe::run_native(
         "Fitsy - FIT Viewer for Astrophotographers",
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            settings::keep_on_screen(cc);
+            if settings.window_maximized {
+                // not in the ViewportBuilder: setting the size would undo it
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
             // the whole app is dark: menus and dialogs shouldn't follow the system theme
             cc.egui_ctx.set_theme(egui::Theme::Dark);
-            // eframe restores all egui state; start with every scroll bar at its default position
-            cc.egui_ctx.data_mut(|d| d.remove_by_type::<egui::scroll_area::State>());
             // reopen the folder from last time (if it still exists)
-            let initial = cc
-                .storage
-                .and_then(|s| s.get_string("last_dir"))
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir());
-            // zoom inspector level from last time (default 400%)
-            let zoom = cc
-                .storage
-                .and_then(|s| s.get_string("preview_zoom"))
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|v| ZOOM_LEVELS.contains(v))
-                .unwrap_or(400);
+            let initial = settings.last_folder.clone().filter(|p| p.is_dir());
+            let zoom = settings.zoom.filter(|z| ZOOM_LEVELS.contains(z)).unwrap_or(400);
             let mut app = App::new(initial, zoom);
-            app.set_tree_root(cc.storage.and_then(|s| s.get_string("favorite")).map(PathBuf::from));
-            app.import_from =
-                cc.storage.and_then(|s| s.get_string("import_from")).filter(|d| !d.is_empty()).map(PathBuf::from);
+            app.favorites = settings.favorites.clone().unwrap_or_default();
+            app.set_tree_root(settings.favorite.clone());
             app.check_tree_root(); // in case it is no longer a favorite
-            app.theme = cc
-                .storage
-                .and_then(|s| s.get_string("theme"))
-                .and_then(|name| Theme::from_name(&name))
-                .unwrap_or_default();
+            app.import_from = settings.import_folder.clone();
+            app.theme = settings.theme;
+            app.settings = settings;
+            app.settings_path = path;
             Ok(Box::new(app))
         }),
     )

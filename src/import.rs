@@ -1,4 +1,4 @@
-//! "Import…": copy or move a folder from anywhere into a folder of the tree.
+//! "Import Folder…": copy or move a folder from anywhere into a folder of the tree.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -671,7 +671,8 @@ mod tests {
         assert_eq!(app.favorites, [target.clone()]);
         assert_eq!((app.dir.clone(), app.tree_root.clone()), (Some(target.clone()), Some(target.clone())));
         assert!(app.selected.is_empty() && app.files.is_empty()); // being listed again
-        let files = app.scan_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().1;
+        let mut files = app.scan_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().1;
+        files.sort(); // they are in order of time
         assert_eq!(files, [target.join("a.fit"), target.join("a_1.fit")]);
         assert!(app.dialog.is_some()); // tells about the other name
         std::fs::remove_dir_all(&base).unwrap();
