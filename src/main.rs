@@ -926,12 +926,12 @@ mod title_bar_tests {
         let mut w = Window::new();
         w.click(pos2(21.0, 19.0));
         w.click(pos2(40.0, 75.0));
-        assert_eq!(w.click(pos2(180.0, 75.0)), []);
+        assert_eq!(w.click(pos2(180.0, 105.0)), []);
         assert!(w.about && w.url.is_none());
         w.about = false;
         w.click(pos2(21.0, 19.0));
         w.click(pos2(40.0, 75.0));
-        w.click(pos2(180.0, 96.0));
+        w.click(pos2(180.0, 75.0));
         assert!(!w.about && w.url.as_deref() == Some(PROJECT_URL));
         w.click(pos2(21.0, 19.0));
         assert_eq!(w.click(pos2(40.0, 105.0)), [Cmd::Close]);
