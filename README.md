@@ -1,19 +1,29 @@
-# fitsy
-A visual astrophotography FIT file viewer used to help visually cull rejected images from a nights capture.
+# Fitsy
 
-Currently only Windows is supported but Linux and MacOS are planned.
+Fitsy is a fast viewer for astrophotography FITS images (`.fit` and `.fits`). It helps you look through a night's images and set aside the bad ones before stacking.
 
-# AI Disclosure
-Fitsy is written using Rust with assistance from Claude AI.
+- Browse a folder as thumbnails with capture time and exposure, or view one image at a time
+- Mark images to reject or keep with a single key
+- Check stars and focus with the Zoom Inspector, and read the image's metadata
+- Move rejected images out of the way, and import and organize folders
+- Use the red theme to protect your night vision
 
-# Screens
-Full Image View 
-![Full image view](docs/full_image_view_screen.png)
-Thumbnail View
-![Thumbnail view](docs/thumbs_view_screen.png)
+Fitsy currently runs on Windows. Linux and macOS versions are planned.
 
-# license
+## Download
+
+Get the latest version from the [releases page](https://github.com/kumbach/fitsy/releases/latest). Extract the zip and run `fitsy.exe`.
+
+## User guide
+
+See the [Fitsy User Guide](https://github.com/kumbach/fitsy/wiki) for how to get started, keyboard shortcuts and troubleshooting.
+
+## AI disclosure
+
+Fitsy is written in Rust with assistance from Claude AI.
+
+## License
+
 Copyright (c) 2026 Kevin Umbach
 
 Fitsy is free software, licensed under the [GNU General Public License v3.0](LICENSE). It comes with no warranty.
-

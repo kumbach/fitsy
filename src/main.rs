@@ -737,6 +737,7 @@ fn window_button(ui: &mut egui::Ui, kind: WindowButton) -> egui::Response {
 }
 
 const PROJECT_URL: &str = "https://github.com/kumbach/fitsy";
+const GUIDE_URL: &str = "https://github.com/kumbach/fitsy/wiki";
 
 /// Replaces the Windows title bar: menu, app name and window buttons. Drag it to move the
 /// window, double-click it to maximize. The menu sets `theme` and `about`.
@@ -779,9 +780,11 @@ fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
                             }
                         });
                         ui.menu_button("Help", |ui| {
-                            if ui.button("Fitsy Website").clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(PROJECT_URL)); // in the default browser
-                                ui.close_menu();
+                            for (name, url) in [("Fitsy User Guide", GUIDE_URL), ("Fitsy Project Home", PROJECT_URL)] {
+                                if ui.button(name).clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(url)); // in the default browser
+                                    ui.close_menu();
+                                }
                             }
                             ui.separator();
                             if ui.button("About Fitsy").clicked() {
@@ -926,13 +929,15 @@ mod title_bar_tests {
         let mut w = Window::new();
         w.click(pos2(21.0, 19.0));
         w.click(pos2(40.0, 75.0));
-        assert_eq!(w.click(pos2(180.0, 105.0)), []);
+        assert_eq!(w.click(pos2(180.0, 126.0)), []);
         assert!(w.about && w.url.is_none());
         w.about = false;
-        w.click(pos2(21.0, 19.0));
-        w.click(pos2(40.0, 75.0));
-        w.click(pos2(180.0, 75.0));
-        assert!(!w.about && w.url.as_deref() == Some(PROJECT_URL));
+        for (y, url) in [(75.0, PROJECT_URL), (96.0, GUIDE_URL)] {
+            w.click(pos2(21.0, 19.0));
+            w.click(pos2(40.0, 75.0));
+            w.click(pos2(180.0, y));
+            assert!(!w.about && w.url.as_deref() == Some(url));
+        }
         w.click(pos2(21.0, 19.0));
         assert_eq!(w.click(pos2(40.0, 105.0)), [Cmd::Close]);
     }
