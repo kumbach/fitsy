@@ -24,6 +24,9 @@ fn typed_path(text: &str) -> PathBuf {
     let text = text.trim().trim_matches('"');
     // "D:" alone means the current folder of that drive
     let text = if text.len() == 2 && text.ends_with(':') { format!("{text}\\") } else { text.to_string() };
+    if network::is_network(Path::new(&text)) {
+        return PathBuf::from(text.replace('/', "\\").trim_end_matches('\\'));
+    }
     Path::new(&text).components().collect() // without "/" or a "\" at the end
 }
 
@@ -59,7 +62,7 @@ impl Browser {
 
     /// The folder that the user chose.
     pub fn chosen(&self) -> Option<PathBuf> {
-        Some(typed_path(&self.path)).filter(|p| self.chosen && p.is_absolute())
+        Some(typed_path(&self.path)).filter(|p| self.chosen && (p.is_absolute() || network::is_server(p)))
     }
 
     /// List a folder in the background: the drive may be slow or a network share.
@@ -70,6 +73,7 @@ impl Browser {
         std::thread::spawn(move || {
             let folders = match &dir {
                 None => Ok(list_drives()),
+                Some(d) if network::is_server(d) => network::list_shares(d),
                 Some(d) if !d.is_absolute() => Err("Enter a full path, such as D:\\Images".into()),
                 Some(d) => std::fs::read_dir(d)
                     .map(|_| list_subdirs(d))
@@ -78,6 +82,13 @@ impl Browser {
             let _ = tx.send((gen, dir, folders));
             ctx.request_repaint();
         });
+    }
+
+    /// Go to a folder that the user entered elsewhere.
+    pub fn open(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        self.chosen = true;
+        self.error = None;
+        self.browse(Some(dir), ctx);
     }
 
     pub fn receive(&mut self, ctx: &egui::Context) {
@@ -109,8 +120,8 @@ impl Browser {
         let mut go = None;
         ui.horizontal(|ui| {
             let up = ui.add_enabled(self.at.is_some(), egui::Button::new("Up").min_size(egui::vec2(40.0, 22.0)));
-            if up.on_hover_text("Go to the parent folder").clicked() {
-                go = Some(self.at.as_ref().and_then(|d| d.parent()).map(Path::to_path_buf));
+            if up.tip("Go to the parent folder").clicked() {
+                go = Some(self.at.as_deref().and_then(network::parent_folder));
             }
             let edit = egui::TextEdit::singleline(&mut self.path)
                 .hint_text("Choose a folder below or enter its path")
@@ -197,7 +208,8 @@ pub fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enabled: bool) -> Option<bool
 
 /// Modal dialog to choose a folder for the favorites.
 pub struct AddFavorite {
-    browser: Browser,
+    pub browser: Browser,
+    network: Option<network::NetworkPrompt>, // shown instead of the browser
 }
 
 pub enum Choice {
@@ -207,11 +219,16 @@ pub enum Choice {
 
 impl AddFavorite {
     pub fn new(start: Option<PathBuf>, ctx: &egui::Context) -> Self {
-        AddFavorite { browser: Browser::new(start, ctx) }
+        AddFavorite { browser: Browser::new(start, ctx), network: None }
+    }
+
+    /// Esc goes back from the network prompt to the browser. True if the dialog is to be closed.
+    pub fn escape(&mut self) -> bool {
+        self.network.take().is_none()
     }
 
     fn add(&mut self, folder: PathBuf) -> Option<Choice> {
-        if folder.is_dir() {
+        if folder.is_dir() || network::is_server(&folder) {
             return Some(Choice::Add(folder));
         }
         self.browser.error = Some(format!("Folder not found: {}", folder.display()));
@@ -220,6 +237,19 @@ impl AddFavorite {
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Choice> {
         self.browser.receive(ctx);
+        if let Some(prompt) = &mut self.network {
+            match prompt.show(ctx) {
+                Some(answer) => {
+                    self.network = None;
+                    if let network::Answer::Open(path) = answer {
+                        self.browser.open(path, ctx);
+                    }
+                    ctx.request_repaint();
+                }
+                None => {}
+            }
+            return None;
+        }
         let mut choice = None;
         let open = dialog_window(ctx, "Add favorite", |ui| {
             let folder = self.browser.chosen();
@@ -227,7 +257,17 @@ impl AddFavorite {
                 Some(f) => format!("Add \"{}\" to the favorites", folder_label(f)),
                 None => "Choose a folder to add to the favorites".into(),
             };
-            ui.label(egui::RichText::new(what).color(PANEL_TEXT));
+            let row = egui::vec2(ui.available_width(), 24.0);
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = ui.add(egui::Button::new("Network…").min_size(egui::vec2(76.0, 24.0)));
+                if button.tip(r"Enter a network path, such as \\seestar").clicked() {
+                    self.network = Some(network::NetworkPrompt::new());
+                    ui.ctx().request_repaint();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    tip::short_label(ui, egui::RichText::new(what).color(PANEL_TEXT));
+                });
+            });
             ui.add_space(6.0);
             self.browser.show(ui);
             choice = match dialog_buttons(ui, "Add", folder.is_some()) {
@@ -252,6 +292,8 @@ mod tests {
         assert_eq!(typed_path(" \"D:\\My images\" "), PathBuf::from("D:\\My images"));
         assert_eq!(typed_path("D:/My images/").to_str(), Some("D:\\My images"));
         assert_eq!(typed_path("D:").to_str(), Some("D:\\"));
+        assert_eq!(typed_path(r"\\seestar\").to_str(), Some(r"\\seestar"));
+        assert_eq!(typed_path("//seestar/EMMC Images/").to_str(), Some(r"\\seestar\EMMC Images"));
         assert!(list_drives().contains(&PathBuf::from("C:\\")));
     }
 

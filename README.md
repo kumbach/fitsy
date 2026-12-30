@@ -18,9 +18,9 @@ Get the latest version from the [releases page](https://github.com/kumbach/fitsy
 
 See the [Fitsy User Guide](https://github.com/kumbach/fitsy/wiki) for how to get started, keyboard shortcuts and troubleshooting.
 
-## AI disclosure
+## AI disclosure (or an experienced developer tries vibe coding)
 
-Fitsy is written in Rust with assistance from Claude AI.
+Fitsy is written in Rust with assistance from Claude AI. What started as a curious prompt in Claude turned into a full application that you can use in your astrophotography workflow.
 
 ## License
 

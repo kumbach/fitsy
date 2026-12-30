@@ -8,7 +8,11 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 mod browse;
 mod import;
 mod move_to;
+mod network;
 mod settings;
+mod tip;
+
+use tip::Tip;
 
 // ───────────────────────── FITS parsing ─────────────────────────
 
@@ -397,6 +401,62 @@ fn count_fits(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// Files in a folder that Fitsy doesn't show, because they are not FIT files.
+#[derive(Debug, Default, PartialEq)]
+struct OtherFiles {
+    names: Vec<String>, // relative to the folder; only the first ones
+    count: usize,
+    unreadable: usize, // sub-folders
+}
+
+impl OtherFiles {
+    const MAX_NAMES: usize = 10;
+
+    /// Everything in `root`, also in its sub-folders and if it is hidden. Links are not followed.
+    fn find(root: &Path) -> Self {
+        let mut found = OtherFiles::default();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                found.unreadable += 1;
+                continue;
+            };
+            for path in entries.filter_map(|e| e.ok()) {
+                let (is_dir, path) = (path.file_type().is_ok_and(|t| t.is_dir()), path.path());
+                if is_dir {
+                    dirs.push(path);
+                } else if !is_fit_name(&path) {
+                    found.count += 1;
+                    if found.names.len() < Self::MAX_NAMES {
+                        found.names.push(path.strip_prefix(root).unwrap_or(&path).display().to_string());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn warning(&self) -> Option<String> {
+        let mut parts = vec![];
+        if self.count > 0 {
+            let what = if self.count == 1 {
+                "1 file that is not a FIT file. Fitsy doesn't show it, but it will be recycled too:".to_string()
+            } else {
+                format!("{} files that are not FIT files. Fitsy doesn't show them, but they will be recycled too:", self.count)
+            };
+            let mut text = format!("Warning: the folder contains {what}\n{}", self.names.join("\n"));
+            if self.count > self.names.len() {
+                text += &format!("\n…and {} more", self.count - self.names.len());
+            }
+            parts.push(text);
+        }
+        if self.unreadable > 0 {
+            parts.push("Warning: not every folder in it could be read, so it may contain other files.".into());
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+}
+
 /// Year, month, day, hour, minute, second in local time.
 type DateTime = [u16; 6];
 
@@ -467,6 +527,9 @@ fn adopt_old_file(old: &Path, new: &Path) -> std::io::Result<()> {
 }
 
 fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
+    if network::is_server(dir) {
+        return network::list_shares(dir).unwrap_or_default();
+    }
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -502,7 +565,9 @@ fn moved_path(p: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
 
 /// Show a folder in Windows File Explorer (or the platform's file manager).
 fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
-    std::fs::read_dir(dir)?; // Explorer would silently show another folder if this one is gone
+    if !network::is_server(dir) {
+        std::fs::read_dir(dir)?; // Explorer would silently show another folder if this one is gone
+    }
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -532,9 +597,14 @@ fn contains(dir: &Path, p: &Path) -> bool {
     dir == p || is_ancestor(&dir, &p)
 }
 
+/// A drive, network share or network computer: not a folder that can be renamed or recycled.
+fn is_top(p: &Path) -> bool {
+    p.file_name().is_none() || network::is_server(p)
+}
+
 /// Folder name for display; drives have none, so they show as "D:".
 fn folder_label(p: &Path) -> String {
-    match p.file_name() {
+    match p.file_name().filter(|_| !is_top(p)) {
         Some(name) => name.to_string_lossy().into_owned(),
         None => p.to_string_lossy().trim_end_matches(['\\', '/']).to_string(),
     }
@@ -693,6 +763,8 @@ fn paint_theme(ctx: &egui::Context, theme: Theme, filter: &SharedTintFilter) {
 }
 
 const TITLE_BAR_HEIGHT: f32 = 38.0;
+/// The app name in the title bar: the same quiet blue as in Scopsy.
+const TITLE: Color32 = Color32::from_rgb(110, 160, 215);
 
 #[derive(Clone, Copy, PartialEq)]
 enum WindowButton {
@@ -810,9 +882,15 @@ fn title_bar(ctx: &egui::Context, theme: &mut Theme, about: &mut bool) {
                 });
                 let x = ui.cursor().left();
                 ui.painter().vline(x, ui.max_rect().y_range(), egui::Stroke::new(1.0_f32, Color32::from_gray(62)));
-                ui.add_space(14.0);
-                let name = egui::RichText::new("Fitsy").size(16.0).color(Color32::from_gray(230));
-                ui.add(egui::Label::new(name).selectable(false));
+
+                // the app name, in the middle of the window
+                let p = ui.painter();
+                let name = p.layout_no_wrap("Fitsy".into(), egui::FontId::proportional(17.0), TITLE);
+                let middle = egui::pos2(ctx.screen_rect().center().x, ui.max_rect().center().y);
+                let at = middle - name.size() / 2.0;
+                // there is no bold font: drawn twice, a little apart, it looks like one
+                p.galley(at, name.clone(), TITLE);
+                p.galley(at + egui::vec2(0.8, 0.0), name, TITLE);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if window_button(ui, WindowButton::Close).clicked() {
@@ -1007,6 +1085,8 @@ fn dialog_backdrop(ctx: &egui::Context) {
         });
 }
 
+const NO_RECYCLE_BIN: &str = "There is no Recycle Bin for folders on a network share";
+
 /// What a confirmation dialog does when it is confirmed.
 #[derive(Clone, Debug, PartialEq)]
 enum DialogAction {
@@ -1015,6 +1095,7 @@ enum DialogAction {
     RenameFolder(PathBuf), // to the name in the dialog's input field
     NewFolder(PathBuf),    // in this folder, named by the input field
     RemoveFavorite(PathBuf),
+    SetNickname(PathBuf), // of this favorite, to the text in the input field
 }
 
 impl DialogAction {
@@ -1025,6 +1106,7 @@ impl DialogAction {
             DialogAction::RenameFolder(_) => "Rename",
             DialogAction::NewFolder(_) => "Create",
             DialogAction::RemoveFavorite(_) => "Remove",
+            DialogAction::SetNickname(_) => "Save",
         }
     }
 }
@@ -1038,6 +1120,8 @@ struct MessageDialog {
     focused: bool,         // the input field has been given the focus
     error: Option<String>, // why the input was not accepted
     action: Option<DialogAction>, // None: just a message with an OK button
+    warning: Option<String>,
+    checking: Option<Receiver<Option<String>>>, // the warning is on its way: can't be confirmed yet
 }
 
 /// Buttons for something that deserves a second look: white on red.
@@ -1051,6 +1135,10 @@ fn red_buttons(ui: &mut egui::Ui) {
 
 /// Show a modal message. Returns true / false once it is confirmed / dismissed with the mouse.
 fn message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Option<bool> {
+    if let Some(warning) = dialog.checking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        dialog.warning = warning;
+        dialog.checking = None;
+    }
     dialog_backdrop(ctx);
     let (mut open, mut answer) = (true, None);
     egui::Window::new(dialog.title)
@@ -1067,8 +1155,16 @@ fn message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Option<boo
                 style_scrollbar(ui);
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     ui.label(egui::RichText::new(&dialog.text).color(PANEL_TEXT));
+                    if let Some(warning) = &dialog.warning {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(warning).color(DANGER));
+                    }
                 });
             });
+            if dialog.checking.is_some() {
+                ui.add_space(8.0);
+                ui.weak("Checking for files that are not FIT files…");
+            }
             if let Some(input) = &mut dialog.input {
                 ui.add_space(6.0);
                 let mut edit = egui::TextEdit::singleline(input).desired_width(f32::INFINITY).show(ui);
@@ -1099,6 +1195,9 @@ fn message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Option<boo
                         answer = Some(false);
                     }
                     ui.scope(|ui| {
+                        if dialog.checking.is_some() {
+                            ui.disable();
+                        }
                         if matches!(action, DialogAction::RecycleFolder(_)) {
                             red_buttons(ui);
                         }
@@ -1284,7 +1383,7 @@ fn stop_icon(ui: &mut egui::Ui) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
     let color = if resp.hovered() { DANGER } else { Color32::from_gray(200) };
     ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(), egui::vec2(11.0, 11.0)), 1.5, color);
-    resp.on_hover_text("Stop loading thumbnails")
+    resp.tip("Stop loading thumbnails")
 }
 
 /// Small circular-arrow "refresh" icon button, drawn with the painter (no font glyph needed).
@@ -1317,7 +1416,7 @@ fn refresh_icon(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         color,
         egui::Stroke::NONE,
     ));
-    resp.on_hover_text("Refresh")
+    resp.tip("Refresh")
 }
 
 const VIEW_ICON: f32 = 28.0;
@@ -1341,7 +1440,7 @@ fn view_icon(ui: &mut egui::Ui, min: egui::Pos2, fill: bool, tip: &str) -> egui:
     if !fill {
         painter.rect_filled(egui::Rect::from_center_size(c, vec2(6.0, 8.0)), 0.0, PANEL_TEXT);
     }
-    resp.on_hover_text(tip)
+    resp.tip(tip)
 }
 
 /// Where the "Beginning" / "End" bar goes: at the left / right edge of the view.
@@ -1413,7 +1512,7 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon, enabled: bool, tip: &str) ->
         painter.add(Shape::closed_line(outline, stroke));
         painter.line_segment([at(1.0, -3.8), at(3.8, -1.0)], stroke);
     }
-    resp.on_hover_text(tip)
+    resp.tip(tip)
 }
 
 /// Small "x" button that removes a list entry.
@@ -1424,7 +1523,7 @@ fn remove_icon(ui: &mut egui::Ui) -> egui::Response {
     let (c, r) = (rect.center(), 3.5);
     ui.painter().line_segment([c - egui::vec2(r, r), c + egui::vec2(r, r)], stroke);
     ui.painter().line_segment([c + egui::vec2(-r, r), c + egui::vec2(r, -r)], stroke);
-    resp.on_hover_text("Remove from favorites")
+    resp.tip("Remove from favorites")
 }
 
 /// Panel title: full-width light-blue bar with black bold text; `add_right` adds
@@ -1689,6 +1788,7 @@ struct App {
     settings_path: Option<PathBuf>,       // None = don't save them
     settings_time: std::time::Instant,    // when they were saved
     favorites: Vec<PathBuf>,
+    nicknames: settings::Nicknames, // of favorites
     tree_root: Option<PathBuf>, // the favorite shown in the folder tree
     restore_req: Option<Vec<PathBuf>>, // files to move from a rejects folder back to its parent
     children: HashMap<PathBuf, Option<Vec<PathBuf>>>, // sub-folders of expanded tree nodes (None = being listed)
@@ -1763,6 +1863,7 @@ impl App {
             settings_path: None,
             settings_time: std::time::Instant::now(),
             favorites: vec![],
+            nicknames: Default::default(),
             tree_root: None,
             restore_req: None,
             children: HashMap::new(),
@@ -1915,6 +2016,12 @@ impl App {
     fn can_reveal(&self, target: &Path) -> bool {
         let Some(root) = self.tree_root.as_deref().map(norm) else { return false };
         let mut chain: Vec<String> = target.ancestors().map(norm).collect(); // target first
+        // the parent of a network share is the computer
+        if let Some((server, _)) = chain.iter().rfind(|c| !c.is_empty()).and_then(|c| c.rsplit_once('\\')) {
+            if network::is_server(Path::new(server)) {
+                chain.push(server.to_string());
+            }
+        }
         let Some(end) = chain.iter().position(|c| *c == root) else { return false };
         chain.truncate(end + 1); // folders above the root don't matter
         !self.children.iter().any(|(parent, kids)| {
@@ -2075,7 +2182,7 @@ impl App {
             .show(ui, |ui| {
                 path_header(ui, path.as_deref(), |_| {});
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("Back").small()).on_hover_text("Back to the thumbnails (Esc)").clicked() {
+                    if ui.add(egui::Button::new("Back").small()).tip("Back to the thumbnails (Esc)").clicked() {
                         self.thumb_mode = true;
                         self.scroll_thumb = true;
                     }
@@ -2096,7 +2203,7 @@ impl App {
                     }
                     ui.add_space(12.0);
                     let button = |ui: &mut egui::Ui, text, tip| {
-                        ui.add(egui::Button::new(text).small()).on_hover_text(tip).clicked()
+                        ui.add(egui::Button::new(text).small()).tip(tip).clicked()
                     };
                     if button(ui, "R - Reject", "Select this image and go to the next one") {
                         self.mark_and_advance(true, ctx);
@@ -2308,7 +2415,7 @@ impl App {
                             }
                         });
                     }
-                    resp.on_hover_text(name);
+                    resp.tip(name);
                 }
             }
         });
@@ -2372,7 +2479,25 @@ impl App {
     fn remove_favorite(&mut self, p: &Path) {
         let np = norm(p);
         self.favorites.retain(|f| norm(f) != np);
+        self.nicknames.remove(&np);
         self.check_tree_root();
+    }
+
+    /// An empty nickname removes it.
+    fn set_nickname(&mut self, favorite: &Path, nickname: &str) {
+        let nickname = nickname.replace(char::is_control, " "); // it is saved on one line
+        match nickname.trim() {
+            "" => self.nicknames.remove(&norm(favorite)),
+            nickname => self.nicknames.insert(norm(favorite), nickname.to_string()),
+        };
+    }
+
+    /// Name of a favorite in the list, with its nickname: "M 33 (Best)".
+    fn favorite_label(&self, favorite: &Path) -> String {
+        match self.nicknames.get(&norm(favorite)) {
+            Some(nickname) => format!("{} ({nickname})", folder_label(favorite)),
+            None => folder_label(favorite),
+        }
     }
 
     /// The innermost favorite that contains `dir`.
@@ -2419,11 +2544,15 @@ impl App {
     /// Close the message dialog and, if it was confirmed, do what it asked about.
     fn answer_dialog(&mut self, confirmed: bool, ctx: &egui::Context) {
         ctx.request_repaint(); // without the backdrop, or it would swallow the next click
+        if confirmed && self.dialog.as_ref().is_some_and(|d| d.checking.is_some()) {
+            return; // not before the user has seen the warning
+        }
         let Some(mut dialog) = self.dialog.take().filter(|_| confirmed) else { return };
         match dialog.action.clone() {
             Some(DialogAction::MoveToRejects(paths)) => self.reject_files(paths, ctx),
             Some(DialogAction::RecycleFolder(dir)) => self.recycle_folder(dir, ctx),
             Some(DialogAction::RemoveFavorite(dir)) => self.remove_favorite(&dir),
+            Some(DialogAction::SetNickname(dir)) => self.set_nickname(&dir, &dialog.input.unwrap_or_default()),
             Some(action @ (DialogAction::RenameFolder(_) | DialogAction::NewFolder(_))) => {
                 let name = dialog.input.clone().unwrap_or_default();
                 let result = match &action {
@@ -2446,6 +2575,16 @@ impl App {
             title: "Remove favorite",
             text: format!("Remove \"{}\" from the favorites?\nThe folder itself is not deleted.", folder_label(&dir)),
             action: Some(DialogAction::RemoveFavorite(dir)),
+            ..Default::default()
+        });
+    }
+
+    fn ask_nickname(&mut self, favorite: PathBuf) {
+        self.dialog = Some(MessageDialog {
+            title: "Nickname",
+            text: format!("Nickname for \"{}\" (leave it empty for none):", favorite.display()),
+            input: Some(self.nicknames.get(&norm(&favorite)).cloned().unwrap_or_default()),
+            action: Some(DialogAction::SetNickname(favorite)),
             ..Default::default()
         });
     }
@@ -2531,6 +2670,9 @@ impl App {
         let moved = |p: &Path| moved_path(p, old, new);
         for f in &mut self.favorites {
             if let Some(p) = moved(f) {
+                if let Some(nickname) = self.nicknames.remove(&norm(f)) {
+                    self.nicknames.entry(norm(&p)).or_insert(nickname);
+                }
                 *f = p;
             }
         }
@@ -2573,6 +2715,7 @@ impl App {
 
     /// Show an imported folder in the tree, without selecting it.
     fn finish_import(&mut self, done: import::Imported, ctx: &egui::Context) {
+        let title = self.import.as_ref().map_or("Import folder", |i| i.title());
         self.close_import();
         let was_inside = done.moved && self.dir.as_deref().is_some_and(|d| contains(&done.source, d));
         if done.moved {
@@ -2600,13 +2743,13 @@ impl App {
             }
         }
         if let Some(note) = done.note {
-            self.show_error("Import folder", note);
+            self.show_error(title, note);
         }
     }
 
     fn close_import(&mut self) {
-        if let Some(import) = self.import.take() {
-            self.import_from = import.location();
+        if let Some(location) = self.import.take().and_then(|i| i.import_location()) {
+            self.import_from = location;
         }
     }
 
@@ -2616,8 +2759,16 @@ impl App {
     }
 
     /// Ask before moving a whole folder to the Windows Recycle Bin.
-    fn ask_recycle_folder(&mut self, dir: PathBuf) {
+    /// Warns about files in it that Fitsy doesn't show.
+    fn ask_recycle_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let (tx, checking) = channel();
+        let (folder, ctx) = (dir.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(OtherFiles::find(&folder).warning());
+            ctx.request_repaint();
+        });
         self.dialog = Some(MessageDialog {
+            checking: Some(checking),
             title: "Move to Recycle Bin",
             text: format!("Move the folder \"{}\" and everything in it to the Recycle Bin?", dir.display()),
             action: Some(DialogAction::RecycleFolder(dir)),
@@ -2644,6 +2795,7 @@ impl App {
         }
         let before = self.favorites.len();
         self.favorites.retain(|f| !inside(f.as_path()));
+        self.nicknames.retain(|k, _| !inside(Path::new(k)));
         if self.favorites.len() != before {
             self.check_tree_root();
         }
@@ -2689,11 +2841,15 @@ impl App {
         let is_cur = self.dir.as_ref().map(|d| norm(d) == np).unwrap_or(false);
         let scroll_here = is_cur && self.reveal.is_some();
         let is_fav = self.favorites.iter().any(|f| norm(f) == np);
-        let is_drive = path.file_name().is_none();
+        let (is_top, is_server) = (is_top(path), network::is_server(path));
+        let is_root = self.tree_root.as_deref().is_some_and(|root| norm(root) == np); // the first one
 
         state
             .show_header(ui, |ui| {
-                let r = ui.selectable_label(is_cur, self.tree_label(path));
+                let mut r = ui.selectable_label(is_cur, self.tree_label(path));
+                if is_root {
+                    r = r.tip(path.display().to_string());
+                }
                 if r.clicked() {
                     *picked = Some(path.to_path_buf());
                 }
@@ -2714,22 +2870,29 @@ impl App {
                         *fav_req = Some((path.to_path_buf(), true));
                         ui.close_menu();
                     }
-                    ui.separator();
-                    if ui.button("New Folder…").clicked() {
-                        self.ask_new_folder(path.to_path_buf());
-                        ui.close_menu();
+                    if !is_server {
+                        ui.separator();
+                        if ui.button("New Folder…").clicked() {
+                            self.ask_new_folder(path.to_path_buf());
+                            ui.close_menu();
+                        }
+                        if ui.button("Import Folder…").clicked() {
+                            self.import = Some(import::Import::new(path.to_path_buf(), self.import_from.clone(), ui.ctx()));
+                            ui.close_menu();
+                        }
                     }
-                    if ui.button("Import Folder…").clicked() {
-                        self.import = Some(import::Import::new(path.to_path_buf(), self.import_from.clone(), ui.ctx()));
-                        ui.close_menu();
-                    }
-                    if !is_drive {
+                    if !is_top {
                         if ui.button("Rename…").clicked() {
                             self.ask_rename_folder(path.to_path_buf());
                             ui.close_menu();
                         }
-                        if ui.button("Move to Recycle Bin…").clicked() {
-                            self.ask_recycle_folder(path.to_path_buf());
+                        if ui.button("Move or Copy…").clicked() {
+                            self.import = Some(import::Import::send(path.to_path_buf(), ui.ctx()));
+                            ui.close_menu();
+                        }
+                        let recycle = ui.add_enabled(!network::is_remote(path), egui::Button::new("Move to Recycle Bin…"));
+                        if recycle.disabled_tip(NO_RECYCLE_BIN).clicked() {
+                            self.ask_recycle_folder(path.to_path_buf(), ui.ctx());
                             ui.close_menu();
                         }
                     }
@@ -2868,6 +3031,7 @@ impl App {
         settings.theme = self.theme;
         settings.last_folder = self.dir.clone().or(settings.last_folder);
         settings.favorites = Some(self.favorites.clone());
+        settings.nicknames = self.nicknames.clone();
         settings.favorite = self.tree_root.clone();
         settings.import_folder = self.import_from.clone();
         settings.zoom = Some(self.preview_zoom);
@@ -2877,9 +3041,11 @@ impl App {
     fn save_settings(&mut self, settings: settings::Settings) {
         let Some(path) = self.settings_path.as_ref().filter(|_| settings != self.settings) else { return };
         let mut text = settings.clone();
-        if settings.favorites == self.settings.favorites {
+        if (&settings.favorites, &settings.nicknames) == (&self.settings.favorites, &self.settings.nicknames) {
             // another Fitsy window may have changed them
-            text.favorites = settings::Settings::load(path).ok().and_then(|s| s.favorites).or(text.favorites);
+            if let Some(saved) = settings::Settings::load(path).ok().filter(|s| s.favorites.is_some()) {
+                (text.favorites, text.nicknames) = (saved.favorites, saved.nicknames);
+            }
         }
         self.settings_time = std::time::Instant::now();
         match text.save(path) {
@@ -3023,8 +3189,8 @@ impl eframe::App for App {
                 if esc || enter {
                     self.answer_dialog(!esc, ctx);
                 }
-            } else if self.adding.is_some() {
-                if esc {
+            } else if let Some(adding) = &mut self.adding {
+                if esc && adding.escape() {
                     self.adding = None;
                     ctx.request_repaint();
                 }
@@ -3205,6 +3371,7 @@ impl eframe::App for App {
                 // ── favorites ──
                 let mut fav_pick: Option<PathBuf> = None;
                 let mut fav_remove: Option<PathBuf> = None;
+                let mut fav_nickname: Option<PathBuf> = None;
                 egui::TopBottomPanel::top("favorites")
                     .resizable(true)
                     .default_height(self.settings.panel("favorites", 110.0))
@@ -3233,18 +3400,22 @@ impl eframe::App for App {
                                             }
                                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                                ui.selectable_label(shown, folder_label(&f))
+                                                ui.selectable_label(shown, self.favorite_label(&f))
                                             })
                                             .inner
                                         })
                                         .inner
                                     })
                                     .inner
-                                    .on_hover_text(f.display().to_string());
+                                    .tip(f.display().to_string());
                                 if r.clicked() {
                                     fav_pick = Some(f.clone());
                                 }
                                 r.context_menu(|ui| {
+                                    if ui.button("Nickname…").clicked() {
+                                        fav_nickname = Some(f.clone());
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Remove from favorites").clicked() {
                                         fav_remove = Some(f.clone());
                                         ui.close_menu();
@@ -3255,6 +3426,9 @@ impl eframe::App for App {
                     });
                 if let Some(d) = fav_remove {
                     self.ask_remove_favorite(d);
+                }
+                if let Some(d) = fav_nickname {
+                    self.ask_nickname(d);
                 }
                 if let Some(d) = fav_pick {
                     self.select_favorite(d, ctx);
@@ -3273,14 +3447,16 @@ impl eframe::App for App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let root = self.tree_root.as_deref();
                             let target = self.dir.clone().filter(|d| {
-                                d.file_name().is_some() && root.is_some_and(|root| contains(root, d))
+                                !is_top(d) && root.is_some_and(|root| contains(root, d))
                             });
                             let name = target.as_deref().map(folder_label).unwrap_or("the open folder".into());
-                            let recycle = header_icon(ui, HeaderIcon::Recycle, target.is_some(), &format!("Move {name} to the Recycle Bin"));
+                            let remote = target.as_deref().is_some_and(network::is_remote);
+                            let tip = if remote { NO_RECYCLE_BIN.into() } else { format!("Move {name} to the Recycle Bin") };
+                            let recycle = header_icon(ui, HeaderIcon::Recycle, target.is_some() && !remote, &tip);
                             let rename = header_icon(ui, HeaderIcon::Rename, target.is_some(), &format!("Rename {name}"));
                             if let Some(dir) = target {
                                 if recycle.clicked() {
-                                    self.ask_recycle_folder(dir);
+                                    self.ask_recycle_folder(dir, ctx);
                                 } else if rename.clicked() {
                                     self.ask_rename_folder(dir);
                                 }
@@ -3367,7 +3543,7 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!self.cards.is_empty(), egui::Button::new("Copy").small())
-                            .on_hover_text("Copy all metadata to the clipboard")
+                            .tip("Copy all metadata to the clipboard")
                             .clicked()
                         {
                             let text: String = self
@@ -3387,7 +3563,7 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(&c.key).monospace().strong());
                             let r = ui.label(&c.value);
                             if !c.comment.is_empty() {
-                                r.on_hover_text(&c.comment);
+                                r.tip(&c.comment);
                             }
                             ui.end_row();
                         }
@@ -3411,7 +3587,7 @@ impl eframe::App for App {
                         if done < total && self.thumbs_stopped {
                             ui.add_space(16.0);
                             ui.weak(format!("Loading stopped: {done} of {total} thumbnails"))
-                                .on_hover_text("Click the refresh icon above the thumbnails to load the rest");
+                                .tip("Click the refresh icon above the thumbnails to load the rest");
                         } else if done < total {
                             ui.add_space(16.0);
                             // light track + dark text, readable over the filled and unfilled parts
@@ -3524,7 +3700,7 @@ impl eframe::App for App {
         if add_fav {
             // next to the favorite in the tree
             let start = match &self.tree_root {
-                Some(root) => root.parent().map(Path::to_path_buf),
+                Some(root) => network::parent_folder(root),
                 None => self.dir.clone(),
             };
             self.adding = Some(browse::AddFavorite::new(start, ctx));
@@ -3695,6 +3871,74 @@ mod tree_root_tests {
         app.favorites.retain(|f| *f != astro);
         app.check_tree_root();
         assert_eq!(app.tree_root, Some(other));
+    }
+
+    #[test]
+    fn warns_about_other_files_before_recycling() {
+        let base = std::env::temp_dir().join(format!("fitsy_others_{}", std::process::id()));
+        let (fits, mixed) = (base.join("fits"), base.join("mixed"));
+        std::fs::create_dir_all(&fits).unwrap();
+        std::fs::create_dir_all(mixed.join("sub")).unwrap();
+        for file in [fits.join("a.fit"), fits.join("b.FITS"), mixed.join("a.fit"), mixed.join("sub").join("notes.txt")] {
+            std::fs::write(file, "x").unwrap();
+        }
+        assert_eq!(OtherFiles::find(&fits).warning(), None);
+        assert!(OtherFiles::find(&base.join("missing")).warning().unwrap().contains("could be read"));
+        for i in 0..12 {
+            std::fs::write(mixed.join(format!("{i}.jpg")), "x").unwrap();
+        }
+        let warning = OtherFiles::find(&mixed).warning().unwrap();
+        assert!(warning.contains("13 files") && warning.ends_with("…and 3 more"), "{warning}");
+        for i in 0..12 {
+            std::fs::remove_file(mixed.join(format!("{i}.jpg"))).unwrap();
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        // while it is checking, Enter does nothing
+        let (tx, rx) = channel();
+        app.ask_recycle_folder(mixed.clone(), &ctx);
+        let real = app.dialog.as_mut().unwrap().checking.replace(rx);
+        app.answer_dialog(true, &ctx);
+        assert!(app.dialog.is_some() && mixed.exists());
+        tx.send(real.unwrap().recv().unwrap()).unwrap();
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(message_dialog(ctx, app.dialog.as_mut().unwrap()), None);
+        });
+        let dialog = app.dialog.as_ref().unwrap();
+        assert!(dialog.checking.is_none() && dialog.warning.as_ref().unwrap().ends_with(r"sub\notes.txt"));
+        app.answer_dialog(false, &ctx);
+        assert!(app.dialog.is_none() && mixed.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn nicknames() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(None, 400);
+        let astro = PathBuf::from(r"D:\Astro");
+        app.favorites = vec![astro.clone()];
+        let enter = |app: &mut App, was: &str, text: &str, confirmed| {
+            app.ask_nickname(astro.clone());
+            let input = app.dialog.as_mut().unwrap().input.as_mut().unwrap();
+            assert_eq!(std::mem::replace(input, text.into()), was);
+            app.answer_dialog(confirmed, &ctx);
+            assert!(app.dialog.is_none());
+        };
+        enter(&mut app, "", " My\nbest ", true);
+        assert_eq!(app.favorite_label(&astro), "Astro (My best)");
+        enter(&mut app, "My best", "other", false); // cancelled
+        assert_eq!(app.current_settings().nicknames.values().collect::<Vec<_>>(), ["My best"]);
+
+        // it follows a folder that is renamed
+        let new = PathBuf::from(r"D:\Stars");
+        app.folder_moved(&astro, &new);
+        assert_eq!((app.favorite_label(&new), app.favorite_label(&astro)), ("Stars (My best)".into(), "Astro".into()));
+        app.set_nickname(&new, " ");
+        assert_eq!(app.favorite_label(&new), "Stars");
+        app.set_nickname(&new, "x");
+        app.remove_favorite(&new);
+        assert!(app.nicknames.is_empty());
     }
 
     #[test]
@@ -3982,10 +4226,11 @@ fn main() -> eframe::Result<()> {
             // the whole app is dark: menus and dialogs shouldn't follow the system theme
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             // reopen the folder from last time (if it still exists)
-            let initial = settings.last_folder.clone().filter(|p| p.is_dir());
+            let initial = settings.last_folder.clone().filter(|p| p.is_dir() || network::is_server(p));
             let zoom = settings.zoom.filter(|z| ZOOM_LEVELS.contains(z)).unwrap_or(400);
             let mut app = App::new(initial, zoom);
             app.favorites = settings.favorites.clone().unwrap_or_default();
+            app.nicknames = settings.nicknames.clone();
             app.set_tree_root(settings.favorite.clone());
             app.check_tree_root(); // in case it is no longer a favorite
             app.import_from = settings.import_folder.clone();

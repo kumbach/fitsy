@@ -1,5 +1,5 @@
 //! What is remembered between runs, in a small text file: one `name = value` per line,
-//! then the favorites, one folder per line.
+//! then the favorites, one folder per line: `D:\Astro` or `D:\Astro | Nickname`.
 
 use super::*;
 
@@ -18,6 +18,7 @@ pub struct Settings {
     pub theme: Theme,
     pub last_folder: Option<PathBuf>,
     pub favorites: Option<Vec<PathBuf>>, // None = not in the file
+    pub nicknames: Nicknames,
     pub favorite: Option<PathBuf>, // shown in the folder tree
     pub import_folder: Option<PathBuf>,
     pub zoom: Option<u32>,
@@ -43,15 +44,24 @@ fn split_line(line: &str) -> Option<(&str, String)> {
     Some((name.trim(), value.trim().to_string()))
 }
 
+/// Nicknames of favorites, by `norm`alised path.
+pub type Nicknames = BTreeMap<String, String>;
+
 /// One folder per line, without duplicates.
-fn folder_list<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = vec![];
+fn folder_list<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<PathBuf>, Nicknames) {
+    let (mut folders, mut nicknames): (Vec<PathBuf>, _) = (vec![], Nicknames::new());
     for line in lines.map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if !folders.iter().any(|f| norm(f) == norm(Path::new(line))) {
-            folders.push(line.into());
+        // a path can't contain a "|"
+        let (folder, nickname) = line.split_once('|').unwrap_or((line, ""));
+        let (folder, nickname) = (Path::new(folder.trim()), nickname.trim());
+        if !folders.iter().any(|f| norm(f) == norm(folder)) {
+            folders.push(folder.into());
+            if !nickname.is_empty() {
+                nicknames.insert(norm(folder), nickname.into());
+            }
         }
     }
-    folders
+    (folders, nicknames)
 }
 
 impl Settings {
@@ -79,7 +89,8 @@ impl Settings {
             }
         }
         if text.lines().any(|l| l.trim() == FAVORITES) {
-            s.favorites = Some(folder_list(lines));
+            let (favorites, nicknames) = folder_list(lines);
+            (s.favorites, s.nicknames) = (Some(favorites), nicknames);
         }
         s
     }
@@ -101,7 +112,10 @@ impl Settings {
         let mut text: String = std::iter::once("# Fitsy settings\r\n".to_string()).chain(lines).collect();
         if let Some(favorites) = &self.favorites {
             text += &format!("\r\n{FAVORITES}\r\n");
-            text.extend(favorites.iter().map(|f| format!("{}\r\n", f.display())));
+            text.extend(favorites.iter().map(|f| match self.nicknames.get(&norm(f)) {
+                Some(nickname) => format!("{} | {nickname}\r\n", f.display()),
+                None => format!("{}\r\n", f.display()),
+            }));
         }
         text
     }
@@ -129,7 +143,8 @@ impl Settings {
             return;
         }
         let Some((file, text)) = old.iter().find_map(|f| Some((f, std::fs::read_to_string(f).ok()?))) else { return };
-        self.favorites = Some(folder_list(text.lines()));
+        let (favorites, nicknames) = folder_list(text.lines());
+        (self.favorites, self.nicknames) = (Some(favorites), nicknames);
         if self.save(path).is_ok() && file.parent() == path.parent() {
             let _ = std::fs::remove_file(file);
         }
@@ -211,6 +226,7 @@ mod tests {
             theme: Theme::Red,
             last_folder: Some("D:\\Astro = Fotos\\M 31 #2".into()),
             favorites: Some(vec!["D:\\Astro".into(), "D:\\a = b".into()]),
+            nicknames: [("d:\\a = b".to_string(), "Best | of #1 (new)".to_string())].into(),
             favorite: Some("D:\\Astro".into()),
             import_folder: None,
             zoom: Some(800),
@@ -221,6 +237,7 @@ mod tests {
         };
         let text = s.to_text();
         assert!(text.contains("last_folder = D:\\Astro = Fotos\\M 31 #2\r\n") && !text.contains("import_folder"));
+        assert!(text.ends_with("[favorites]\r\nD:\\Astro\r\nD:\\a = b | Best | of #1 (new)\r\n"));
         assert_eq!(Settings::parse(&text), s);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
     }

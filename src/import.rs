@@ -1,4 +1,5 @@
 //! "Import Folder…": copy or move a folder from anywhere into a folder of the tree.
+//! "Move or Copy…": copy or move a folder of the tree to anywhere.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -44,7 +45,7 @@ impl Contents {
             let entry = entry.map_err(err)?;
             let (kind, rel) = (entry.file_type().map_err(err)?, rel.join(entry.file_name()));
             if kind.is_symlink() {
-                return Err(format!("{} is a link to another place, which can't be imported", root.join(rel).display()));
+                return Err(format!("{} is a link to another place, which can't be copied", root.join(rel).display()));
             } else if kind.is_dir() {
                 self.dirs.push(rel.clone());
                 self.read(root, &rel, cancel)?;
@@ -56,8 +57,10 @@ impl Contents {
     }
 }
 
-/// Copy or move the folder `source` into the folder `dest`. None if it was cancelled.
-fn import_folder(source: &Path, dest: &Path, moving: bool, progress: &Progress) -> Result<Option<Imported>, String> {
+const OTHER_DRIVE: &str = "A folder can't be moved to another drive. Use Copy instead.";
+
+/// Where the folder `source` will be when it is copied or moved into the folder `dest`.
+fn target_in(source: &Path, dest: &Path) -> Result<PathBuf, String> {
     let name = source.file_name().filter(|_| source.is_absolute()).ok_or("Choose a folder, not a whole drive")?;
     for dir in [source, dest] {
         if !dir.is_dir() {
@@ -66,11 +69,27 @@ fn import_folder(source: &Path, dest: &Path, moving: bool, progress: &Progress) 
     }
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if contains(&real(source), &real(dest)) {
-        return Err("A folder can't be imported into itself".into());
+        return Err("A folder can't be copied or moved into itself".into());
     }
     let target = dest.join(name);
     if contains(&real(&target), &real(source)) {
         return Err(format!("\"{}\" is already in \"{}\"", name.to_string_lossy(), folder_label(dest)));
+    }
+    Ok(target)
+}
+
+/// Copy or move the folder `source` into the folder `dest`. None if it was cancelled.
+/// Moving to another drive is only possible with `any_drive`.
+fn import_folder(
+    source: &Path,
+    dest: &Path,
+    moving: bool,
+    any_drive: bool,
+    progress: &Progress,
+) -> Result<Option<Imported>, String> {
+    let target = target_in(source, dest)?;
+    if moving && !any_drive && !move_to::same_drive(source, dest) {
+        return Err(OTHER_DRIVE.into());
     }
     let merged = target.exists();
     if moving && !merged {
@@ -79,6 +98,7 @@ fn import_folder(source: &Path, dest: &Path, moving: bool, progress: &Progress) 
                 let source = source.to_path_buf();
                 return Ok(Some(Imported { source, target, moved: true, merged, note: None }));
             }
+            Err(e) if is_other_drive(&e) && !any_drive => return Err(OTHER_DRIVE.into()),
             // another drive: copy, then remove the original
             Err(e) if is_other_drive(&e) => {}
             Err(e) => return Err(format!("Could not move the folder: {e}")),
@@ -191,7 +211,8 @@ fn copy_folder(
                 return Ok(());
             }
             let (from, to) = (source.join(file), target.join(file));
-            let err = |e: std::io::Error| format!("Could not import {}: {e}", from.display());
+            let verb = if moving { "move" } else { "copy" };
+            let err = |e: std::io::Error| format!("Could not {verb} {}: {e}", from.display());
             let free = free_path(&from, &to).map_err(err)?;
             done.suffixed += free.as_ref().is_some_and(|f| *f != to) as usize;
             match free {
@@ -229,7 +250,7 @@ fn copy_folder(
             Err(e) if undone => Err(e),
             result => Err(format!(
                 "{}\nNot everything could be put back. Check these folders:\n{}\n{}",
-                result.err().unwrap_or("The import was cancelled.".into()),
+                result.err().unwrap_or("Cancelled.".into()),
                 source.display(),
                 target.display()
             )),
@@ -249,7 +270,7 @@ fn copy_folder(
     let mut moved = false;
     if moving {
         progress.removing.store(true, Ordering::SeqCst);
-        // only what was imported: files that were added in the meantime stay
+        // only what was copied: files that were added in the meantime stay
         for file in &done.originals {
             let _ = std::fs::remove_file(file);
         }
@@ -260,7 +281,7 @@ fn copy_folder(
         moved = !source.exists();
         if !moved {
             notes.push(format!(
-                "Everything was imported, but the original could not be removed completely:\n{}",
+                "Everything was copied, but the original could not be removed completely:\n{}",
                 source.display()
             ));
         }
@@ -278,10 +299,12 @@ struct Job {
     result: Receiver<Result<Option<Imported>, String>>,
 }
 
-/// Modal dialog to browse for a folder and copy or move it into `dest`.
+/// Modal dialog to browse for a folder and copy or move it into `dest`, or the other way round:
+/// to browse for the place where a given folder is to go.
 pub struct Import {
-    dest: PathBuf,
-    browser: browse::Browser, // for the source
+    dest: PathBuf,            // once it is known
+    folder: Option<PathBuf>,  // to be moved or copied; None = the user chooses what to import
+    browser: browse::Browser, // for the other one
     confirm: Option<Confirm>, // asking for confirmation
     job: Option<Job>,
 }
@@ -303,7 +326,17 @@ pub enum Outcome {
 
 impl Import {
     pub fn new(dest: PathBuf, start: Option<PathBuf>, ctx: &egui::Context) -> Self {
-        Import { dest, browser: browse::Browser::new(start, ctx), confirm: None, job: None }
+        Import { dest, folder: None, browser: browse::Browser::new(start, ctx), confirm: None, job: None }
+    }
+
+    /// Move or copy `folder` to a place that the user chooses.
+    pub fn send(folder: PathBuf, ctx: &egui::Context) -> Self {
+        let near = network::parent_folder(&folder);
+        Import { folder: Some(folder), ..Import::new(PathBuf::new(), near, ctx) }
+    }
+
+    pub fn title(&self) -> &'static str {
+        if self.folder.is_some() { "Move or copy folder" } else { "Import folder" }
     }
 
     pub fn running(&self) -> bool {
@@ -315,9 +348,9 @@ impl Import {
         self.confirm.take().is_none() && !self.running()
     }
 
-    /// The folder being browsed, to start there next time.
-    pub fn location(&self) -> Option<PathBuf> {
-        self.browser.location()
+    /// Where the user was browsing for a folder to import, to start there next time.
+    pub fn import_location(&self) -> Option<Option<PathBuf>> {
+        self.folder.is_none().then(|| self.browser.location())
     }
 
     pub fn start(&mut self, source: PathBuf, moving: bool, ctx: &egui::Context) {
@@ -325,9 +358,9 @@ impl Import {
         let progress = Arc::new(Progress::default());
         self.browser.error = None;
         self.job = Some(Job { moving, name: folder_label(&source), progress: progress.clone(), result });
-        let (dest, ctx) = (self.dest.clone(), ctx.clone());
+        let (dest, any_drive, ctx) = (self.dest.clone(), self.folder.is_none(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(import_folder(&source, &dest, moving, &progress));
+            let _ = tx.send(import_folder(&source, &dest, moving, any_drive, &progress));
             ctx.request_repaint();
         });
     }
@@ -338,7 +371,7 @@ impl Import {
         let result = match self.job.as_ref()?.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The import stopped unexpectedly".into()),
+            Err(TryRecvError::Disconnected) => Err("It stopped unexpectedly".into()),
         };
         self.job = None;
         match result {
@@ -357,7 +390,7 @@ impl Import {
         }
         dialog_backdrop(ctx);
         let mut open = true;
-        egui::Window::new("Import folder")
+        egui::Window::new(self.title())
             .id(egui::Id::new("import_dialog"))
             .order(egui::Order::Foreground) // above the backdrop
             .open(&mut open)
@@ -387,6 +420,20 @@ impl Import {
     fn ask(&mut self, source: PathBuf, moving: bool) {
         let target = self.dest.join(source.file_name().unwrap_or_default());
         self.confirm = Some(Confirm { exists: target.is_dir(), source, target, moving });
+    }
+
+    /// Like `ask`, for the folder that is to go to `dest`. Says so if it can't.
+    fn ask_to(&mut self, dest: PathBuf, moving: bool) {
+        let Some(folder) = self.folder.clone() else { return };
+        self.browser.error = match target_in(&folder, &dest) {
+            Err(e) => Some(e),
+            Ok(_) if moving && !move_to::same_drive(&folder, &dest) => Some(OTHER_DRIVE.into()),
+            Ok(_) => None,
+        };
+        if self.browser.error.is_none() {
+            self.dest = dest;
+            self.ask(folder, moving);
+        }
     }
 
     /// Ask before anything is copied or moved.
@@ -438,12 +485,16 @@ impl Import {
 
     fn show_browser(&mut self, ui: &mut egui::Ui) -> Option<Outcome> {
         let mut outcome = None;
-        let source = self.browser.chosen().filter(|s| s.file_name().is_some());
-        let what = match &source {
-            Some(s) => format!("Import \"{}\"", folder_label(s)),
-            None => "Choose a folder to import".into(),
+        let sending = self.folder.is_some();
+        // a drive or share can be the destination, but it can't be imported
+        let chosen = self.browser.chosen().filter(|c| if sending { !network::is_server(c) } else { !is_top(c) });
+        let what = match (&self.folder, &chosen) {
+            (Some(f), Some(c)) => format!("Move or copy \"{}\" into \"{}\"", folder_label(f), folder_label(c)),
+            (Some(f), None) => format!("Choose the folder to move or copy \"{}\" into", folder_label(f)),
+            (None, Some(c)) => format!("Import \"{}\" into {}", folder_label(c), self.dest.display()),
+            (None, None) => format!("Choose a folder to import into {}", self.dest.display()),
         };
-        ui.label(egui::RichText::new(format!("{what} into {}", self.dest.display())).color(PANEL_TEXT));
+        ui.label(egui::RichText::new(what).color(PANEL_TEXT));
         ui.add_space(6.0);
         self.browser.show(ui);
         ui.add_space(10.0);
@@ -451,16 +502,20 @@ impl Import {
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = |ui: &mut egui::Ui, enabled, text, tip| {
                 let button = egui::Button::new(text).min_size(egui::vec2(76.0, 24.0));
-                ui.add_enabled(enabled, button).on_hover_text(tip).clicked()
+                ui.add_enabled(enabled, button).tip(tip).clicked()
             };
-            if button(ui, true, "Cancel", "Close without importing") {
+            if button(ui, true, "Cancel", "Close without moving or copying") {
                 outcome = Some(Outcome::Close);
             }
-            let ok = source.is_some();
+            let ok = chosen.is_some();
             let moved = button(ui, ok, "Move…", "Move the folder: the original is removed");
             let copied = button(ui, ok, "Copy…", "Copy the folder: the original stays");
-            if let Some(source) = source.filter(|_| moved || copied) {
-                self.ask(source, moved);
+            if let Some(chosen) = chosen.filter(|_| moved || copied) {
+                if sending {
+                    self.ask_to(chosen, moved);
+                } else {
+                    self.ask(chosen, moved);
+                }
             }
         });
         outcome
@@ -472,7 +527,7 @@ fn show_progress(ui: &mut egui::Ui, job: &Job) {
     let removing = p.removing.load(Ordering::SeqCst);
     let cancelling = p.cancel.load(Ordering::SeqCst) && !removing;
     let what = match (cancelling, removing, job.moving) {
-        (true, ..) => "Cancelling the import of",
+        (true, ..) => "Cancelling",
         (_, true, _) => "Removing the original of",
         (_, _, true) => "Moving",
         _ => "Copying",
@@ -527,13 +582,13 @@ mod tests {
     fn copies_and_refuses_bad_sources() {
         let (base, night, to) = setup("copy");
         let p = Progress::default();
-        let done = import_folder(&night, &to, false, &p).unwrap().unwrap();
+        let done = import_folder(&night, &to, false, true, &p).unwrap().unwrap();
         assert_eq!((done.target, done.moved, done.merged, done.note), (to.join("night"), false, false, None));
         assert!(is_complete(&night) && is_complete(&to.join("night")));
         assert_eq!((p.files_done.into_inner(), p.bytes_done.into_inner()), (2, 6));
 
         let refused = |source: &Path, dest: &Path| {
-            [false, true].map(|moving| import_folder(source, dest, moving, &Progress::default()).unwrap_err())
+            [false, true].map(|moving| import_folder(source, dest, moving, true, &Progress::default()).unwrap_err())
         };
         assert!(refused(&night, night.parent().unwrap())[1].contains("already in"));
         assert!(refused(&night, &night)[1].contains("into itself"));
@@ -548,7 +603,7 @@ mod tests {
     #[test]
     fn moves_on_same_drive_and_between_drives() {
         let (base, night, to) = setup("move");
-        let done = import_folder(&night, &to, true, &Progress::default()).unwrap().unwrap();
+        let done = import_folder(&night, &to, true, false, &Progress::default()).unwrap().unwrap();
         assert!(done.moved && !night.exists() && is_complete(&to.join("night")));
 
         // between drives it is copied first
@@ -580,7 +635,7 @@ mod tests {
 
             if !moving {
                 // again: everything is there, also under its other name
-                let done = import_folder(&night, &to, false, &Progress::default()).unwrap().unwrap();
+                let done = import_folder(&night, &to, false, true, &Progress::default()).unwrap().unwrap();
                 assert!(done.note.unwrap().ends_with("already there: 3"));
                 assert_eq!(std::fs::read_dir(&target).unwrap().count(), 6);
             }
@@ -672,16 +727,59 @@ mod tests {
         app.dir = Some(night.clone());
         app.files = vec![night.join("a.fit")];
         app.selected.insert(night.join("a.fit"));
+        app.set_nickname(&night, "Best");
 
-        let done = import_folder(&night, &to, true, &Progress::default()).unwrap().unwrap();
+        let done = import_folder(&night, &to, true, true, &Progress::default()).unwrap().unwrap();
         app.finish_import(done, &ctx);
         assert_eq!(app.favorites, [target.clone()]);
+        assert_eq!(app.favorite_label(&target), "night (Best)");
         assert_eq!((app.dir.clone(), app.tree_root.clone()), (Some(target.clone()), Some(target.clone())));
         assert!(app.selected.is_empty() && app.files.is_empty()); // being listed again
         let mut files = app.scan_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().1;
         files.sort(); // they are in order of time
         assert_eq!(files, [target.join("a.fit"), target.join("a_1.fit")]);
         assert!(app.dialog.is_some()); // tells about the other name
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn sends_a_folder_but_moves_it_only_on_the_same_drive() {
+        let (base, night, to) = setup("send");
+        let ctx = egui::Context::default();
+        let mut send = Import::send(night.clone(), &ctx);
+        assert_eq!((send.title(), send.import_location()), ("Move or copy folder", None));
+
+        for (dest, error) in [(night.join("sub"), "into itself"), (base.join("from"), "already in"), (base.join("no"), "not found")] {
+            for moving in [false, true] {
+                send.ask_to(dest.clone(), moving);
+                assert!(send.confirm.is_none() && send.browser.error.as_ref().unwrap().contains(error));
+            }
+        }
+        // only asks, so nothing is written there
+        if let Some(other) = list_drives().into_iter().find(|d| d.is_dir() && !move_to::same_drive(d, &base)) {
+            send.ask_to(other.clone(), true);
+            assert!(send.confirm.is_none() && send.browser.error.as_deref() == Some(OTHER_DRIVE));
+            assert_eq!(import_folder(&night, &other, true, false, &Progress::default()), Err(OTHER_DRIVE.into()));
+            send.ask_to(other.clone(), false);
+            assert!(send.browser.error.is_none());
+            assert_eq!(send.confirm.take().unwrap().target, other.join("night"));
+        }
+
+        for (moving, dest) in [(false, to.clone()), (true, base.clone())] {
+            send.ask_to(dest.clone(), moving);
+            let confirm = send.confirm.take().unwrap();
+            assert_eq!((&confirm.source, confirm.moving), (&night, moving));
+            send.start(confirm.source, moving, &ctx);
+            let done = loop {
+                match send.poll() {
+                    Some(Outcome::Finished(done)) => break done,
+                    Some(_) => panic!(),
+                    None => assert_eq!(send.browser.error, None),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(done.moved == moving && night.exists() != moving && is_complete(&dest.join("night")));
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 
