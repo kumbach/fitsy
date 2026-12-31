@@ -18,6 +18,10 @@ Get the latest version from the [releases page](https://github.com/kumbach/fitsy
 
 See the [Fitsy User Guide](https://github.com/kumbach/fitsy/wiki) for how to get started, keyboard shortcuts and troubleshooting.
 
+## Scopsy
+
+Do you have a ZWO Seestar smart telescope? Fitsy's companion [Scopsy](https://github.com/kumbach/Scopsy) controls it from your computer: find targets, plan a night, watch the live image and download what it captured. Then use Fitsy to go through the images. Scopsy is still in development.
+
 ## AI disclosure (or an experienced developer tries vibe coding)
 
 Fitsy is written in Rust with assistance from Claude AI. What started as a curious prompt in Claude turned into a full application that you can use in your astrophotography workflow.
